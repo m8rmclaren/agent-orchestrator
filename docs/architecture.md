@@ -56,6 +56,7 @@ The only persistent session state is:
 - `activity_state` — What the agent last reported (`active`, `idle`, `waiting_input`, `blocked`, `exited`). In Chat, `waiting_input` means an approval, input request, or reauthentication is pending. TUI hooks can use it for an empty prompt; `blocked` means a pending permission decision. Automation must never inject input into a blocked session.
 - `hibernated_at` — A Chat provider host was deliberately stopped after a settled idle turn; its native conversation can be resumed on new work.
 - `is_terminated` — Whether the session should be treated as over
+- `parent_session_id` — The same-project session whose `ao spawn` created this one, set once at spawn; empty for a top-level session
 - `session_mode` plus its runtime/provider handle and generation — The currently committed controller epoch
 - `session_interface_transitions` — Durable checkpoints for an in-progress or completed TUI↔Chat handoff
 - PR facts — `pr`, `pr_checks`, `pr_comment` tables
@@ -481,6 +482,18 @@ repository row record the branch that checkout holds. Session IDs
 remain unchanged. Explicit CLI/API session titles are preserved. Explicit
 branches, promptless sessions, Scratch sessions, and existing sessions keep their
 naming behavior.
+A worker may spawn sub-workers. Spawn records the caller as the new session's
+parent when it is a session of the same project, and refuses a spawn whose
+parent chain already holds `MaxWorkerDepth` (2) workers, so delegation stops at
+orchestrator → worker → sub-worker; orchestrators on the chain do not count. In
+a single-repository project, a worker's sub-worker spawned without a base
+branches from the branch checked out in the parent's worktree and requests
+`branch` output: it commits on its own branch without pushing, and the parent
+merges that branch locally. The report coordinator delivers a sub-worker's
+reports to its parent while the parent is live, and to the active orchestrator
+otherwise. Depth and report recipient are derived from `parent_session_id` and
+session liveness at read time and are never stored.
+
 The session's `branchNaming` flag is set from the start of naming until the
 rename lands or is skipped, cleared early while the rename waits for the project
 gate, and cleared at startup. The desktop and mobile app hide the provisional
@@ -831,6 +844,7 @@ erDiagram
         string controller_generation
         string activity_state
         boolean is_terminated
+        string parent_session_id "empty for top-level sessions"
         jsonb metadata
     }
 

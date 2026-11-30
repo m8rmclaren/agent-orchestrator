@@ -70,7 +70,7 @@ func (m *Manager) LaunchColdChatSwitch(
 	// The launch describes the target, never the exited source.
 	targetRec := rec
 	targetRec.Harness = target
-	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.RequestedOutput, true)
+	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.ParentID, rec.RequestedOutput, true)
 	if err != nil {
 		return fmt.Errorf("switch %s: system prompt: %w", id, err)
 	}

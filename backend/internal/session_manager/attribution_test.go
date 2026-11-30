@@ -319,7 +319,7 @@ func TestPRFooterPromptFollowsBetaProjectAndRemote(t *testing.T) {
 			st.projects["mer"] = project
 			beta := tc.beta
 			m.SetCommitAttributionEnabled(func(context.Context) bool { return beta })
-			prompt, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-1", "", false)
+			prompt, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-1", "", "", false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -350,7 +350,7 @@ func TestPRFooterPromptKeepsTheSessionsChoiceAfterSettingsChange(t *testing.T) {
 			st.projects["mer"] = project
 			beta := tc.betaAtStart
 			m.SetCommitAttributionEnabled(func(context.Context) bool { return beta })
-			prompt, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-1", "", false)
+			prompt, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-1", "", "", false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -362,7 +362,7 @@ func TestPRFooterPromptKeepsTheSessionsChoiceAfterSettingsChange(t *testing.T) {
 
 			beta = tc.betaAtRebuild
 			for _, chat := range []bool{false, true} {
-				prompt, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-1", "", chat)
+				prompt, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-1", "", "", chat)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -371,7 +371,7 @@ func TestPRFooterPromptKeepsTheSessionsChoiceAfterSettingsChange(t *testing.T) {
 				}
 			}
 			// A new session follows the settings as they are now.
-			prompt, err = m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-2", "", false)
+			prompt, err = m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-2", "", "", false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -585,7 +585,7 @@ func TestPRFooterPromptFollowsSettingsWithoutARecordedChoice(t *testing.T) {
 	}
 	for _, beta := range []bool{true, false} {
 		m.SetCommitAttributionEnabled(func(context.Context) bool { return beta })
-		prompt, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-1", "", false)
+		prompt, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-1", "", "", false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -638,7 +638,7 @@ func TestPRFooterChoiceIsNotRecordedWhenReposCannotBeListed(t *testing.T) {
 		t.Fatal("recorded a footer choice from a failed repository lookup")
 	}
 	st.workspaceRepoErr = nil
-	prompt, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-1", "", false)
+	prompt, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-1", "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

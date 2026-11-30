@@ -7104,7 +7104,7 @@ func TestSpawnWorker_IncludesReviewCIAndPlanningInstructions(t *testing.T) {
 		"mark every thread you fixed as resolved",
 		"multiple PRs/MRs with CI failures or review comments",
 		"decide the order based on blockers, stack order, failing scope, and user priority",
-		"Do not use the agent runtime's built-in subagent or task-delegation tools",
+		"built-in subagent or task-delegation tools only for read-only research and search",
 		"For complex tasks, write a short implementation plan before editing",
 	} {
 		if !strings.Contains(systemPrompt, want) {
@@ -7147,6 +7147,55 @@ func TestSpawnWorker_AppendsActiveOrchestratorContact(t *testing.T) {
 	}
 	if strings.Contains(agent.lastLaunch.Prompt, "## Orchestrator Agent Coordination") {
 		t.Fatalf("orchestrator coordination must not be in the user prompt:\n%s", agent.lastLaunch.Prompt)
+	}
+}
+
+// A worker may delegate one level down. Its sub-worker coordinates with it
+// while it runs, cannot delegate further, and falls back to the orchestrator
+// once the parent ends.
+func TestSpawnWorker_PromptFollowsParentChain(t *testing.T) {
+	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Config: testRoleAgents()}
+	st.sessions["mer-orch"] = domain.SessionRecord{ID: "mer-orch", ProjectID: "mer", Kind: domain.KindOrchestrator}
+	agent := &recordingAgent{}
+	lookPath := func(string) (string, error) { return "/bin/true", nil }
+	m := New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: agent}, Workspace: &fakeWorkspace{}, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, LookPath: lookPath})
+
+	worker, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, ParentSessionID: "mer-orch", Prompt: "Build the feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerPrompt := agent.lastLaunch.SystemPrompt
+	if !strings.Contains(workerPrompt, "## Delegating to Sub-workers") || !strings.Contains(workerPrompt, "ao send --session mer-orch") {
+		t.Fatalf("orchestrator's worker prompt lacks delegation or its orchestrator:\n%s", workerPrompt)
+	}
+
+	child, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, ParentSessionID: worker.ID, Prompt: "Build one slice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	childPrompt := agent.lastLaunch.SystemPrompt
+	for _, want := range []string{"## Parent Worker Coordination", "ao send --session " + string(worker.ID), "cannot spawn sessions"} {
+		if !strings.Contains(childPrompt, want) {
+			t.Fatalf("sub-worker prompt missing %q:\n%s", want, childPrompt)
+		}
+	}
+	if strings.Contains(childPrompt, "## Delegating to Sub-workers") || strings.Contains(childPrompt, "ao send --session mer-orch") {
+		t.Fatalf("sub-worker prompt offers delegation or points at the orchestrator:\n%s", childPrompt)
+	}
+
+	ended := st.sessions[worker.ID]
+	ended.IsTerminated = true
+	st.sessions[worker.ID] = ended
+	restored, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", child.ID, worker.ID, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(restored, "## Parent Worker Coordination") || !strings.Contains(restored, "ao send --session mer-orch") {
+		t.Fatalf("prompt after the parent ended should point at the orchestrator:\n%s", restored)
+	}
+	if !strings.Contains(restored, "cannot spawn sessions") {
+		t.Fatalf("a sub-worker whose parent ended may still not spawn:\n%s", restored)
 	}
 }
 
@@ -7506,7 +7555,7 @@ func TestSystemPrompt_AppendsConfidentialityGuard(t *testing.T) {
 			lookPath := func(string) (string, error) { return "/bin/true", nil }
 			m := New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: &recordingAgent{}}, Workspace: &fakeWorkspace{}, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, LookPath: lookPath})
 
-			sp, err := m.buildSystemPrompt(ctx, tc.kind, "mer", "mer-1", "", false)
+			sp, err := m.buildSystemPrompt(ctx, tc.kind, "mer", "mer-1", "", "", false)
 			if err != nil {
 				t.Fatalf("buildSystemPrompt: %v", err)
 			}
@@ -7559,7 +7608,7 @@ func TestSystemPrompt_AppendsArtifactGuidance(t *testing.T) {
 		LookPath:  lookPath,
 	})
 
-	sp, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", "", false)
+	sp, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", "", "", false)
 	if err != nil {
 		t.Fatalf("buildSystemPrompt: %v", err)
 	}
@@ -7599,7 +7648,7 @@ func TestSystemPrompt_AppendsArtifactGuidance(t *testing.T) {
 	if strings.Contains(sp, "html_render") {
 		t.Fatalf("terminal session prompt names html_render:\n%s", sp)
 	}
-	chatPrompt, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", "", true)
+	chatPrompt, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", "", "", true)
 	if err != nil {
 		t.Fatalf("buildSystemPrompt chat: %v", err)
 	}
@@ -7633,7 +7682,7 @@ func TestSystemPrompt_OrchestratorGetsArtifactGuidance(t *testing.T) {
 	m := New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: &recordingAgent{}}, Workspace: &fakeWorkspace{}, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, DataDir: t.TempDir(), LookPath: lookPath})
 
 	for _, chat := range []bool{false, true} {
-		sp, err := m.buildSystemPrompt(ctx, domain.KindOrchestrator, "mer", "mer-orchestrator-2", "", chat)
+		sp, err := m.buildSystemPrompt(ctx, domain.KindOrchestrator, "mer", "mer-orchestrator-2", "", "", chat)
 		if err != nil {
 			t.Fatalf("buildSystemPrompt chat=%v: %v", chat, err)
 		}
@@ -7668,7 +7717,7 @@ func TestSystemPrompt_ArtifactRequestedOutput(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			sp, err := m.buildSystemPrompt(ctx, tc.kind, tc.projectID, "mer-7", tc.requestedOutput, tc.chat)
+			sp, err := m.buildSystemPrompt(ctx, tc.kind, tc.projectID, "mer-7", "", tc.requestedOutput, tc.chat)
 			if err != nil {
 				t.Fatalf("buildSystemPrompt: %v", err)
 			}
@@ -7704,7 +7753,7 @@ func TestSystemPrompt_BranchRequestedOutput(t *testing.T) {
 		{"orchestrator ignores branch", domain.KindOrchestrator, domain.RequestedOutputBranch, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sp, err := m.buildSystemPrompt(ctx, tc.kind, "mer", "mer-7", tc.out, true)
+			sp, err := m.buildSystemPrompt(ctx, tc.kind, "mer", "mer-7", "", tc.out, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -7725,7 +7774,7 @@ func TestSystemPrompt_ArtifactRequestedOutputWithoutArtifactDir(t *testing.T) {
 	// No DataDir: artifactPrompt has no directory to name.
 	m := New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: &recordingAgent{}}, Workspace: &fakeWorkspace{}, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, LookPath: lookPath})
 
-	sp, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", domain.RequestedOutputArtifact, false)
+	sp, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", "", domain.RequestedOutputArtifact, false)
 	if err != nil {
 		t.Fatalf("buildSystemPrompt: %v", err)
 	}

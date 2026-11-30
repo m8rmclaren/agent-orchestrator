@@ -1140,7 +1140,7 @@ func (m *Manager) preflightTerminalLaunch(
 	nativeConversationID string,
 	env map[string]string,
 ) error {
-	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.RequestedOutput, false)
+	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.ParentID, rec.RequestedOutput, false)
 	if err != nil {
 		return err
 	}

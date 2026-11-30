@@ -36,6 +36,12 @@ ao spawn [flags]
 
 `--agent` is an alias for `--harness`.
 
+## Sub-workers
+
+A worker can spawn sub-workers for independent slices of its task. Inside a worker, `ao spawn` records the worker as the new session's parent (from `AO_SESSION_ID`). In a single-repository project, unless you pass `--base`, the sub-worker branches from the branch the worker has checked out and delivers its work as commits on its own branch, without pushing or opening a PR (`--output branch`). Its reports, including the final `ao report --done` naming that branch, go to the worker while the worker is running, and to the project orchestrator once it has ended. Merge each finished branch with `git merge <branch>` (worktrees share the repository), then end the sub-worker with `ao session kill <session-id>`.
+
+Delegation is one level deep: a sub-worker cannot spawn sessions, and `ao spawn` from one fails with `SPAWN_DEPTH_EXCEEDED`. Use the agent runtime's built-in subagent tools only for read-only research and search.
+
 Available harnesses: `claude-code`, `codex`, `aider`, `opencode`, `opencode-v2`, `grok`, `droid`, `amp`, `agy`, `crush`, `cursor`, `qwen`, `gemini`, `copilot`, `goose`, `auggie`, `continue`, `devin`, `cline`, `kimi`, `muse`, `kiro`, `kilocode`, `vibe`, `pi`, `kimchi`, `prime-agent`, `autohand`, `omp`, `fx`, `unreal-agent`, `mimo-code`, `minimax-code`, `deepseek-harness`, `openhands`, `command-code`. Check `ao agent ls --refresh` for readiness on the installed build. `unreal-agent` is Chat-only; Gemini, MiMo Code, MiniMax Code, and OpenHands are Terminal UI-only.
 
 `fx` is experimental and Terminal UI only: spawn it with `--agent fx --mode tui`.
@@ -71,6 +77,13 @@ ao spawn --project agent-orchestrator --kind orchestrator --name "coordinate-fix
 # Spawn a standalone worker whose deliverable is an artifact file, not a PR
 ao spawn --standalone --agent claude-code --output artifact --name "q3-report" \
   --prompt "Write a one-page summary of Q3 incidents."
+```
+
+```bash
+# From inside a worker: hand an independent slice to a sub-worker that
+# branches from this worker's branch and reports back here
+ao spawn --name "parser-tests" \
+  --prompt "Add table tests for the config parser in internal/config. Commit on your branch."
 ```
 
 ```bash

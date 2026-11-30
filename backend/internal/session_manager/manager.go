@@ -2440,6 +2440,34 @@ func containsString(values []string, value string) bool {
 	return false
 }
 
+// workerCoordination derives where a worker sends its reports and messages,
+// and how it may delegate, from its stored chain of parents. The parent takes
+// them while it is a live worker; the orchestrator otherwise.
+func (m *Manager) workerCoordination(ctx context.Context, sessionID, parentID domain.SessionID, projectKind domain.ProjectKind) (string, workerDelegation, error) {
+	depth, err := m.workerDepth(ctx, domain.SessionRecord{ID: sessionID, Kind: domain.KindWorker, ParentID: parentID})
+	if err != nil {
+		return "", delegationAsk, err
+	}
+	delegation := delegationAsk
+	switch {
+	case depth >= MaxWorkerDepth:
+		delegation = delegationNone
+	case projectKind == domain.ProjectKindSingleRepo:
+		delegation = delegationSubWorkers
+	}
+	if parentID == "" {
+		return "", delegation, nil
+	}
+	parent, ok, err := m.store.GetSession(ctx, parentID)
+	if err != nil {
+		return "", delegation, fmt.Errorf("load parent session %s: %w", parentID, err)
+	}
+	if !ok || parent.Kind != domain.KindWorker || parent.IsTerminated || parent.Activity.State == domain.ActivityExited {
+		return "", delegation, nil
+	}
+	return string(parent.ID), delegation, nil
+}
+
 // parentWorkBranch is the branch checked out in the parent's worktree, or the
 // parent's recorded session branch when HEAD names no branch.
 func parentWorkBranch(ctx context.Context, parent domain.SessionRecord) string {
@@ -4534,7 +4562,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	if !ok {
 		return RestoreResult{}, relaunchFailed("agent adapter", fmt.Errorf("%s %s: no agent adapter for harness %q", operation, rec.ID, rec.Harness))
 	}
-	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.RequestedOutput, false)
+	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.ParentID, rec.RequestedOutput, false)
 	if err != nil {
 		return RestoreResult{}, relaunchFailed("system prompt", fmt.Errorf("%s %s: system prompt: %w", operation, rec.ID, err))
 	}
@@ -7361,7 +7389,7 @@ func (m *Manager) spawnTexts(ctx context.Context, cfg ports.SpawnConfig, session
 	}
 	// Decide attribution once, before the first prompt asks for the footer.
 	attr = m.recordSpawnAttribution(ctx, cfg.ProjectID, sessionID)
-	systemPrompt, err = m.buildSystemPrompt(ctx, cfg.Kind, cfg.ProjectID, sessionID, cfg.RequestedOutput, domain.NormalizeSessionMode(cfg.RequestedMode) == domain.SessionModeChat)
+	systemPrompt, err = m.buildSystemPrompt(ctx, cfg.Kind, cfg.ProjectID, sessionID, cfg.ParentSessionID, cfg.RequestedOutput, domain.NormalizeSessionMode(cfg.RequestedMode) == domain.SessionModeChat)
 	if err != nil {
 		return "", "", spawnAttribution{}, err
 	}
@@ -7374,8 +7402,9 @@ func (m *Manager) spawnTexts(ctx context.Context, cfg ports.SpawnConfig, session
 // that is active now, not the one from its original spawn.
 // buildSystemPrompt assembles the standing instructions. chat says whether the
 // agent runs as a chat session, the only mode with the html tools and ao render.
-// requestedOutput is the deliverable requested at spawn.
-func (m *Manager) buildSystemPrompt(ctx context.Context, kind domain.SessionKind, projectID domain.ProjectID, sessionID domain.SessionID, requestedOutput domain.RequestedOutput, chat bool) (string, error) {
+// requestedOutput is the deliverable requested at spawn, and parentID the
+// session's stored parent.
+func (m *Manager) buildSystemPrompt(ctx context.Context, kind domain.SessionKind, projectID domain.ProjectID, sessionID, parentID domain.SessionID, requestedOutput domain.RequestedOutput, chat bool) (string, error) {
 	project, err := m.loadProject(ctx, projectID)
 	if err != nil {
 		return "", err
@@ -7406,6 +7435,9 @@ func (m *Manager) buildSystemPrompt(ctx context.Context, kind domain.SessionKind
 			}
 			if ok {
 				cfg.OrchestratorSessionID = string(orchestratorID)
+			}
+			if cfg.ParentWorkerID, cfg.Delegation, err = m.workerCoordination(ctx, sessionID, parentID, project.Kind.WithDefault()); err != nil {
+				return "", err
 			}
 		}
 		rules, err := buildProjectRules(projectRulesConfig{
