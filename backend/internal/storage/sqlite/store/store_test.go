@@ -2453,6 +2453,46 @@ func TestSessionRequestedOutputRoundTripsAndSurvivesUpdate(t *testing.T) {
 	}
 }
 
+func TestSessionParentRoundTripsAndSurvivesUpdate(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedProject(t, s, "tree")
+	parent, err := s.CreateSession(ctx, sampleRecord("tree"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := sampleRecord("tree")
+	rec.ParentID = parent.ID
+	child, err := s.CreateSession(ctx, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := s.GetSession(ctx, child.ID)
+	if err != nil || !ok {
+		t.Fatalf("load: %v %v", ok, err)
+	}
+	if got.ParentID != parent.ID {
+		t.Fatalf("ParentID = %q, want %q", got.ParentID, parent.ID)
+	}
+	// A generic update from a record without the field must not clear it.
+	got.ParentID = ""
+	got.DisplayName = "renamed"
+	if err := s.UpdateSession(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := s.ListSessions(ctx, "tree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parents := map[domain.SessionID]domain.SessionID{}
+	for _, rec := range listed {
+		parents[rec.ID] = rec.ParentID
+	}
+	if parents[child.ID] != parent.ID || parents[parent.ID] != "" {
+		t.Fatalf("listed parents = %v, want %s under %s and a top-level parent", parents, child.ID, parent.ID)
+	}
+}
+
 func TestClaimChatControllerGenerationPreservesRecency(t *testing.T) {
 	st := newTestStore(t)
 	seedProject(t, st, "restart")

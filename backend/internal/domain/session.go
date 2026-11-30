@@ -443,6 +443,10 @@ type SessionRecord struct {
 	IssueID                IssueID      `json:"issueId,omitempty"`
 	Kind                   SessionKind  `json:"kind"`
 	Harness                AgentHarness `json:"harness,omitempty"`
+	// ParentID is the session that spawned this one through `ao spawn`. It is
+	// set once at spawn, only when the parent exists in the same project, and
+	// never changes. Empty for a top-level session.
+	ParentID SessionID `json:"-"`
 	// ReviewerHarness is this session's preferred reviewer. Empty delegates to
 	// the project configuration.
 	ReviewerHarness   ReviewerHarness `json:"reviewerHarness,omitempty" enum:"claude-code,codex,copilot,cursor,kilocode,opencode,opencode-v2,kiro,pi,agy,devin,droid,kimi,kimchi,muse,amp,aider,grok,crush,auggie,cline,autohand"`

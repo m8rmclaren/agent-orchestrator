@@ -321,6 +321,7 @@ func (s *Store) PromoteTaskPreparation(ctx context.Context, id domain.SessionID,
 		Effort:              rec.Metadata.Effort,
 		SessionPermissions:  string(rec.Metadata.Permissions),
 		RequestedOutput:     string(rec.RequestedOutput),
+		ParentSessionID:     string(rec.ParentID),
 		CreatedAt:           rec.CreatedAt,
 		UpdatedAt:           rec.UpdatedAt,
 		AutoInjectReview:    rec.AutoInjectReview,
@@ -1407,6 +1408,7 @@ func rowToRecord(row gen.GetSessionRow) domain.SessionRecord {
 			RoleAgent:                        domain.AgentHarness(row.RoleAgent),
 		},
 		RequestedOutput:   domain.RequestedOutput(row.RequestedOutput),
+		ParentID:          domain.SessionID(row.ParentSessionID),
 		CleanupGeneration: row.CleanupGeneration,
 		CreatedAt:         row.CreatedAt,
 		UpdatedAt:         row.UpdatedAt,
@@ -1548,6 +1550,7 @@ func recordToInsert(rec domain.SessionRecord, num int64) gen.InsertSessionParams
 		ClientRequestID:                  rec.ClientRequestID,
 		ClientRequestHash:                rec.ClientRequestHash,
 		RoleAgent:                        string(rec.Metadata.RoleAgent),
+		ParentSessionID:                  string(rec.ParentID),
 	}
 }
 

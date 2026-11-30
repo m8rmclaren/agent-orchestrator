@@ -1949,6 +1949,39 @@ func TestSpawn_InheritsChatOrchestratorPermissions(t *testing.T) {
 	}
 }
 
+func TestSpawn_RecordsParentOnlyFromTheSameProject(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		parent domain.SessionID
+		want   domain.SessionID
+	}{
+		{"worker in the project", "mer-0", "mer-0"},
+		{"orchestrator in the project", "mer-orch", "mer-orch"},
+		{"session of another project", "other-0", ""},
+		{"unknown session", "mer-missing", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, st, _, _ := newManager()
+			st.sessions["mer-0"] = domain.SessionRecord{ID: "mer-0", ProjectID: "mer", Kind: domain.KindWorker}
+			st.sessions["mer-orch"] = domain.SessionRecord{ID: "mer-orch", ProjectID: "mer", Kind: domain.KindOrchestrator}
+			st.sessions["other-0"] = domain.SessionRecord{ID: "other-0", ProjectID: "other", Kind: domain.KindWorker}
+			rec, _, _, err := m.Spawn(ctx, ports.SpawnConfig{
+				ProjectID: "mer", Kind: domain.KindWorker, ParentSessionID: tc.parent,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored, ok, err := st.GetSession(ctx, rec.ID)
+			if err != nil || !ok {
+				t.Fatalf("load spawned session: %v %v", ok, err)
+			}
+			if rec.ParentID != tc.want || stored.ParentID != tc.want {
+				t.Fatalf("parent = %q (stored %q), want %q", rec.ParentID, stored.ParentID, tc.want)
+			}
+		})
+	}
+}
+
 func TestSpawn_IgnoresNonOrchestratorParent(t *testing.T) {
 	m, st, rt, _ := newManager()
 	st.sessions["mer-0"] = domain.SessionRecord{ID: "mer-0", ProjectID: "mer", Kind: domain.KindWorker}
