@@ -8,6 +8,7 @@ package gen
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"time"
 )
 
@@ -110,16 +111,34 @@ const assignPendingReportsToBatch = `-- name: AssignPendingReportsToBatch :exec
 UPDATE reports
 SET delivery_batch_id = ?1
 WHERE project_id = ?2 AND delivery_state = 'pending'
-  AND delivery_batch_id = ''
+  AND delivery_batch_id = ?3
+  AND session_id IN (/*SLICE:session_ids*/?)
 `
 
 type AssignPendingReportsToBatchParams struct {
 	DeliveryBatchID string
 	ProjectID       string
+	FromBatchID     string
+	SessionIds      []string
 }
 
+// Moves the reporters' pending reports of one batch (” for unbatched) to
+// another batch.
 func (q *Queries) AssignPendingReportsToBatch(ctx context.Context, arg AssignPendingReportsToBatchParams) error {
-	_, err := q.db.ExecContext(ctx, assignPendingReportsToBatch, arg.DeliveryBatchID, arg.ProjectID)
+	query := assignPendingReportsToBatch
+	var queryParams []interface{}
+	queryParams = append(queryParams, arg.DeliveryBatchID)
+	queryParams = append(queryParams, arg.ProjectID)
+	queryParams = append(queryParams, arg.FromBatchID)
+	if len(arg.SessionIds) > 0 {
+		for _, v := range arg.SessionIds {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:session_ids*/?", strings.Repeat(",?", len(arg.SessionIds))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:session_ids*/?", "NULL", 1)
+	}
+	_, err := q.db.ExecContext(ctx, query, queryParams...)
 	return err
 }
 
@@ -610,20 +629,80 @@ func (q *Queries) ListPendingReports(ctx context.Context, arg ListPendingReports
 	return items, nil
 }
 
-const listPendingReportsByProjectSchedule = `-- name: ListPendingReportsByProjectSchedule :many
+const listPendingReportsByProject = `-- name: ListPendingReportsByProject :many
 SELECT id, session_id, project_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, delivery_batch_id, unacknowledged_attempts FROM reports
 WHERE project_id = ? AND delivery_state = 'pending'
 ORDER BY available_at, created_at, id
-LIMIT ?
 `
 
-type ListPendingReportsByProjectScheduleParams struct {
-	ProjectID string
-	Limit     int64
+func (q *Queries) ListPendingReportsByProject(ctx context.Context, projectID string) ([]Report, error) {
+	rows, err := q.db.QueryContext(ctx, listPendingReportsByProject, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Report{}
+	for rows.Next() {
+		var i Report
+		if err := rows.Scan(
+			&i.ID,
+			&i.SessionID,
+			&i.ProjectID,
+			&i.State,
+			&i.Note,
+			&i.Message,
+			&i.CreatedAt,
+			&i.DeliveryState,
+			&i.AvailableAt,
+			&i.SettlementDeadline,
+			&i.RepeatCount,
+			&i.ClaimToken,
+			&i.ClaimedAt,
+			&i.DeliveryAttempts,
+			&i.AcknowledgedAt,
+			&i.LastError,
+			&i.DeliveryBatchID,
+			&i.UnacknowledgedAttempts,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
-func (q *Queries) ListPendingReportsByProjectSchedule(ctx context.Context, arg ListPendingReportsByProjectScheduleParams) ([]Report, error) {
-	rows, err := q.db.QueryContext(ctx, listPendingReportsByProjectSchedule, arg.ProjectID, arg.Limit)
+const listPendingReportsByReportersSchedule = `-- name: ListPendingReportsByReportersSchedule :many
+SELECT id, session_id, project_id, state, note, message, created_at, delivery_state, available_at, settlement_deadline, repeat_count, claim_token, claimed_at, delivery_attempts, acknowledged_at, last_error, delivery_batch_id, unacknowledged_attempts FROM reports
+WHERE project_id = ?1 AND delivery_state = 'pending'
+  AND session_id IN (/*SLICE:session_ids*/?)
+ORDER BY available_at, created_at, id
+LIMIT 1
+`
+
+type ListPendingReportsByReportersScheduleParams struct {
+	ProjectID  string
+	SessionIds []string
+}
+
+func (q *Queries) ListPendingReportsByReportersSchedule(ctx context.Context, arg ListPendingReportsByReportersScheduleParams) ([]Report, error) {
+	query := listPendingReportsByReportersSchedule
+	var queryParams []interface{}
+	queryParams = append(queryParams, arg.ProjectID)
+	if len(arg.SessionIds) > 0 {
+		for _, v := range arg.SessionIds {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:session_ids*/?", strings.Repeat(",?", len(arg.SessionIds))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:session_ids*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
 	if err != nil {
 		return nil, err
 	}
@@ -867,6 +946,40 @@ func (q *Queries) ListReportsBySession(ctx context.Context, sessionID string) ([
 		return nil, err
 	}
 	return items, nil
+}
+
+const pendingBatchHasOtherReporters = `-- name: PendingBatchHasOtherReporters :one
+SELECT EXISTS (
+  SELECT 1 FROM reports
+  WHERE project_id = ?1 AND delivery_state = 'pending'
+    AND delivery_batch_id = ?2
+    AND session_id NOT IN (/*SLICE:session_ids*/?)
+)
+`
+
+type PendingBatchHasOtherReportersParams struct {
+	ProjectID       string
+	DeliveryBatchID string
+	SessionIds      []string
+}
+
+func (q *Queries) PendingBatchHasOtherReporters(ctx context.Context, arg PendingBatchHasOtherReportersParams) (bool, error) {
+	query := pendingBatchHasOtherReporters
+	var queryParams []interface{}
+	queryParams = append(queryParams, arg.ProjectID)
+	queryParams = append(queryParams, arg.DeliveryBatchID)
+	if len(arg.SessionIds) > 0 {
+		for _, v := range arg.SessionIds {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:session_ids*/?", strings.Repeat(",?", len(arg.SessionIds))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:session_ids*/?", "NULL", 1)
+	}
+	row := q.db.QueryRowContext(ctx, query, queryParams...)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }
 
 const putReportInterrupt = `-- name: PutReportInterrupt :exec

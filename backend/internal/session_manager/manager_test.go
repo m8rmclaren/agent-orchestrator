@@ -12314,6 +12314,27 @@ func TestSendSemanticTUIDoesNotAcceptPaneWrite(t *testing.T) {
 	}
 }
 
+// A parent worker receives its sub-workers' reports through the same guarded
+// path as an orchestrator: nothing is written into a pane blocked on a decision.
+func TestSendSemanticTUIWorkerRecipientSkipsBlockedPane(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["w1"] = pastStartupGate(domain.SessionRecord{
+		ID: "w1", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeTUI,
+		Activity: domain.Activity{State: domain.ActivityBlocked},
+		Metadata: domain.SessionMetadata{RuntimeLaunchID: "launch-1"},
+	})
+	msg := &fakeMessenger{}
+	m := newSendTestManager(t, semanticSignalingAgent{}, msg, st)
+	m.store = newFakeSemanticReceiptStore(st)
+
+	if err := m.SendSemantic(context.Background(), "w1", "Reports since your previous turn:", "report-batch:blocked"); err == nil {
+		t.Fatal("SendSemantic to a blocked pane succeeded")
+	}
+	if len(msg.msgs) != 0 {
+		t.Fatalf("pane writes = %d, want none into a blocked pane", len(msg.msgs))
+	}
+}
+
 func TestSendSemanticTUIReadsReceiptBeforeLaterOwnerExit(t *testing.T) {
 	const deliveryID = "report-batch:late123"
 	st := newFakeStore()
