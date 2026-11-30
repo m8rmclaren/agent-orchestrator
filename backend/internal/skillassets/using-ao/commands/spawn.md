@@ -14,6 +14,7 @@ ao spawn [flags]
 | Flag | Meaning | Default / Required |
 |---|---|---|
 | `--branch string` | Branch for the session worktree | `orchestrator/<session-id>/root` |
+| `--base string` | Start the session's branch from this branch, to stack on its pull request; with `--branch`, that branch must be new | The project's default branch; for a sub-worker spawned by a worker, the branch that worker has checked out |
 | `--claim-pr string` | Claim an existing PR. For review-only work, add `--no-takeover --review` | - |
 | `--kind string` | Session role: `worker` or `orchestrator` | `worker` |
 | `--harness string` | Agent harness to use (see list below) | Project `worker.agent`; required if the project has none |
@@ -24,7 +25,7 @@ ao spawn [flags]
 | `--account string` | Claude Code or Codex account id to start on (from `ao account ls`); the account must be signed in | The agent's default account |
 | `--name string` | Display name shown in the sidebar (max 100 characters) | Required |
 | `--mode chat\|tui` | Initial session interface; Chat requires harness support (including Grok Build via native ACP) | Daemon default, otherwise Terminal UI |
-| `--output artifact` | Ask the worker for a file in its artifact directory instead of a PR | Ordinary task |
+| `--output artifact\|branch` | `artifact` asks the worker for a file in its artifact directory instead of a PR; `branch` asks it to commit on its branch, without pushing or opening a PR, for the spawning session to merge | Ordinary task; `branch` for a sub-worker spawned by a worker without `--base` |
 | `--review` | Claim the PR to review it, not work on it: turn off automatic CI and review-comment fixing and native auto-review before the claim. Implies `--no-takeover` | Requires `--claim-pr` |
 | `--no-takeover` | Refuse if another active session owns the claimed PR (requires `--claim-pr`) | - |
 | `--project string` | Project id to spawn the session in | Optional when `--standalone` is used; defaults to `AO_PROJECT_ID` or the current repo's registered project |

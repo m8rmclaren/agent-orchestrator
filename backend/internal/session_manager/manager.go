@@ -1182,6 +1182,41 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 	if standalone && cfg.Kind != domain.KindWorker {
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: standalone sessions must be workers")
 	}
+	// A parent is kept only when it is a session of this project. Any other
+	// reference is dropped here, so the rest of the spawn reads
+	// cfg.ParentSessionID as the validated parent.
+	var parent domain.SessionRecord
+	if cfg.ParentSessionID != "" {
+		found, ok, err := m.store.GetSession(ctx, cfg.ParentSessionID)
+		if err != nil {
+			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: load parent session %s: %w", cfg.ParentSessionID, err)
+		}
+		if ok && found.ProjectID == cfg.ProjectID {
+			parent = found
+		} else {
+			cfg.ParentSessionID = ""
+		}
+	}
+	if parent.ID != "" {
+		depth, err := m.workerDepth(ctx, parent)
+		if err != nil {
+			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
+		}
+		if depth >= MaxWorkerDepth {
+			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w: %s is %d workers deep (limit %d); do the work in that session, or report the need to its parent with ao report", ErrSpawnDepthExceeded, parent.ID, depth, MaxWorkerDepth)
+		}
+	}
+	// A worker's sub-worker starts from the branch the worker is on and hands
+	// its commits back as a branch the worker merges, unless the spawn names
+	// its own base.
+	if parent.Kind == domain.KindWorker && cfg.Kind == domain.KindWorker && projectKind == domain.ProjectKindSingleRepo && strings.TrimSpace(cfg.BaseBranch) == "" {
+		if branch := parentWorkBranch(ctx, parent); branch != "" {
+			cfg.BaseBranch = branch
+			if cfg.RequestedOutput == "" {
+				cfg.RequestedOutput = domain.RequestedOutputBranch
+			}
+		}
+	}
 	if projectKind == domain.ProjectKindScratch && strings.TrimSpace(cfg.Branch) != "" {
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", ErrScratchBranchUnsupported)
 	}
@@ -1209,29 +1244,7 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 	if rolePermission := roleOverride(cfg.Kind, project.Config).AgentConfig.Permissions; rolePermission != "" {
 		projectPermission = rolePermission
 	}
-	// A parent is kept only when it is a session of this project. Any other
-	// reference is dropped here, so the rest of the spawn reads
-	// cfg.ParentSessionID as the validated parent.
-	var parent domain.SessionRecord
-	if cfg.ParentSessionID != "" {
-		found, ok, err := m.store.GetSession(ctx, cfg.ParentSessionID)
-		if err != nil {
-			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: load parent session %s: %w", cfg.ParentSessionID, err)
-		}
-		if ok && found.ProjectID == cfg.ProjectID {
-			parent = found
-		} else {
-			cfg.ParentSessionID = ""
-		}
-	}
 	if parent.ID != "" {
-		depth, err := m.workerDepth(ctx, parent)
-		if err != nil {
-			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
-		}
-		if depth >= MaxWorkerDepth {
-			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w: %s is %d workers deep (limit %d); do the work in that session, or report the need to its parent with ao report", ErrSpawnDepthExceeded, parent.ID, depth, MaxWorkerDepth)
-		}
 		parentPermission, isOrchestrator, err := m.inheritedSpawnPermissions(ctx, parent)
 		if err != nil {
 			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
@@ -2425,6 +2438,17 @@ func containsString(values []string, value string) bool {
 		}
 	}
 	return false
+}
+
+// parentWorkBranch is the branch checked out in the parent's worktree, or the
+// parent's recorded session branch when HEAD names no branch.
+func parentWorkBranch(ctx context.Context, parent domain.SessionRecord) string {
+	if path := strings.TrimSpace(parent.Metadata.WorkspacePath); path != "" {
+		if branch, ok := spawnGitSingleLine(ctx, path, "symbolic-ref", "--short", "-q", "HEAD"); ok {
+			return branch
+		}
+	}
+	return strings.TrimSpace(parent.Metadata.Branch)
 }
 
 // MaxWorkerDepth is how many workers deep a delegation chain may go: an
@@ -7184,12 +7208,17 @@ func isDefaultDevDataDir(dataDir string) bool {
 }
 
 func buildPrompt(cfg ports.SpawnConfig) string {
+	base := cfg.BaseBranch
+	if cfg.RequestedOutput == domain.RequestedOutputBranch {
+		// The Branch Output section replaces the stacked pull request note.
+		base = ""
+	}
 	return buildTaskPrompt(taskPromptConfig{
 		Role:         promptRoleForKind(cfg.Kind),
 		Prompt:       cfg.Prompt,
 		IssueID:      string(cfg.IssueID),
 		IssueContext: cfg.IssueContext,
-		BaseBranch:   cfg.BaseBranch,
+		BaseBranch:   base,
 	})
 }
 
@@ -7428,6 +7457,9 @@ func (m *Manager) buildSystemPrompt(ctx context.Context, kind domain.SessionKind
 	if kind == domain.KindWorker && requestedOutput == domain.RequestedOutputArtifact {
 		cfg.AdditionalSections = append(cfg.AdditionalSections, artifactOutputPrompt)
 	}
+	if kind == domain.KindWorker && requestedOutput == domain.RequestedOutputBranch {
+		cfg.AdditionalSections = append(cfg.AdditionalSections, branchOutputPrompt)
+	}
 	cfg.TimeZone = userTimeZone(ctx, m.dataDir)
 	return buildSystemPromptText(cfg), nil
 }
@@ -7654,6 +7686,15 @@ const artifactOutputPrompt = "## Artifact Output\n\n" +
 	"The initial deliverable for this session is an artifact. Write the finished deliverable as a file in the session artifact directory: HTML for visual work such as pages, dashboards, and diagrams; Markdown for documents. " +
 	"Do not commit the artifact deliverable to the git workspace. Do not push or open a PR/MR unless a later direct human instruction or authorized orchestrator scope update explicitly authorizes one in this same session. " +
 	"If the artifact request is unclear, ask the user what it should contain before writing it."
+
+// branchOutputPrompt is added for a worker spawned with the branch output kind,
+// by default a worker's sub-worker. The session that spawned it merges the
+// branch locally, so nothing is pushed.
+const branchOutputPrompt = "## Branch Output\n\n" +
+	"The deliverable for this session is the commits on its branch. The session that spawned you merges this branch into its own branch when you finish.\n\n" +
+	"- Commit your finished work on this session's branch, and leave nothing the task needs uncommitted.\n" +
+	"- Do not push, open a PR/MR, or merge into another branch unless a later direct human instruction explicitly asks for it in this session. This replaces the pull request steps elsewhere in these instructions.\n" +
+	"- Finish with `ao report --done --note <text>` naming your branch (`git branch --show-current`) and summarizing what you changed and how you verified it."
 
 func (m *Manager) cleanupSystemPromptDir(id domain.SessionID) {
 	dir := m.systemPromptDir(id)

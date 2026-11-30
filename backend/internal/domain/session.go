@@ -90,13 +90,20 @@ const (
 // task flow; it does not change derived status or the Kanban column.
 type RequestedOutput string
 
-// RequestedOutputArtifact asks the agent to deliver a file in the session's
-// artifact directory instead of a pull request.
-const RequestedOutputArtifact RequestedOutput = "artifact"
+// Requested output kinds.
+const (
+	// RequestedOutputArtifact asks the agent to deliver a file in the
+	// session's artifact directory instead of a pull request.
+	RequestedOutputArtifact RequestedOutput = "artifact"
+	// RequestedOutputBranch asks the agent to deliver its commits on its
+	// local branch, for the worker that spawned it to merge, instead of
+	// pushing or opening a pull request.
+	RequestedOutputBranch RequestedOutput = "branch"
+)
 
 // Valid reports whether k is empty or a known output kind.
 func (k RequestedOutput) Valid() bool {
-	return k == "" || k == RequestedOutputArtifact
+	return k == "" || k == RequestedOutputArtifact || k == RequestedOutputBranch
 }
 
 // HasPR reports whether a session's output includes a claimed/observed PR.
@@ -498,7 +505,7 @@ type SessionRecord struct {
 	OutputType         SessionOutputType `json:"outputType" enum:"none,pr,artifact,pr_artifact"`
 	// RequestedOutput is the deliverable requested at spawn. It is fixed after
 	// insertion so restore and agent switching rebuild the same worker prompt.
-	RequestedOutput RequestedOutput `json:"requestedOutput,omitempty" enum:"artifact"`
+	RequestedOutput RequestedOutput `json:"requestedOutput,omitempty" enum:"artifact,branch"`
 	Metadata        SessionMetadata `json:"-"`
 	// CleanupGeneration is a monotonic counter bumped each time the session is
 	// un-terminated (spawn/restore). The terminal-resource reconciler stamps its
