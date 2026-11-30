@@ -1982,6 +1982,57 @@ func TestSpawn_RecordsParentOnlyFromTheSameProject(t *testing.T) {
 	}
 }
 
+func TestSpawn_CapsWorkerDepth(t *testing.T) {
+	orchestrator := domain.SessionRecord{ID: "mer-orch", ProjectID: "mer", Kind: domain.KindOrchestrator}
+	worker := domain.SessionRecord{ID: "mer-w", ProjectID: "mer", Kind: domain.KindWorker, ParentID: "mer-orch"}
+	subWorker := domain.SessionRecord{ID: "mer-sub", ProjectID: "mer", Kind: domain.KindWorker, ParentID: "mer-w"}
+	topLevel := domain.SessionRecord{ID: "mer-top", ProjectID: "mer", Kind: domain.KindWorker}
+	// An orchestrator spawned by a worker does not add a level for its workers.
+	nestedOrchestrator := domain.SessionRecord{ID: "mer-norch", ProjectID: "mer", Kind: domain.KindOrchestrator, ParentID: "mer-top"}
+	underNested := domain.SessionRecord{ID: "mer-un", ProjectID: "mer", Kind: domain.KindWorker, ParentID: "mer-norch"}
+	cycleA := domain.SessionRecord{ID: "mer-a", ProjectID: "mer", Kind: domain.KindWorker, ParentID: "mer-b"}
+	cycleB := domain.SessionRecord{ID: "mer-b", ProjectID: "mer", Kind: domain.KindWorker, ParentID: "mer-a"}
+	for _, tc := range []struct {
+		name    string
+		parent  domain.SessionID
+		refused bool
+	}{
+		{"orchestrator parent", "mer-orch", false},
+		{"worker under an orchestrator", "mer-w", false},
+		{"top-level worker", "mer-top", false},
+		{"orchestrators on the chain do not count", "mer-norch", false},
+		{"sub-worker", "mer-sub", true},
+		{"worker two levels under a worker through an orchestrator", "mer-un", true},
+		{"cyclic chain ends", "mer-a", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, st, rt, _ := newManager()
+			for _, rec := range []domain.SessionRecord{orchestrator, worker, subWorker, topLevel, nestedOrchestrator, underNested, cycleA, cycleB} {
+				st.sessions[rec.ID] = rec
+			}
+			before := len(st.sessions)
+			rec, _, _, err := m.Spawn(ctx, ports.SpawnConfig{
+				ProjectID: "mer", Kind: domain.KindWorker, ParentSessionID: tc.parent,
+			})
+			if !tc.refused {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rec.ParentID != tc.parent {
+					t.Fatalf("parent = %q, want %q", rec.ParentID, tc.parent)
+				}
+				return
+			}
+			if !errors.Is(err, ErrSpawnDepthExceeded) {
+				t.Fatalf("spawn error = %v, want depth refusal", err)
+			}
+			if rt.created != 0 || len(st.sessions) != before {
+				t.Fatalf("refused spawn created runtimes = %d, sessions = %d (was %d)", rt.created, len(st.sessions), before)
+			}
+		})
+	}
+}
+
 func TestSpawn_IgnoresNonOrchestratorParent(t *testing.T) {
 	m, st, rt, _ := newManager()
 	st.sessions["mer-0"] = domain.SessionRecord{ID: "mer-0", ProjectID: "mer", Kind: domain.KindWorker}

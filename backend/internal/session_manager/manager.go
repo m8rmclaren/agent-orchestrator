@@ -74,6 +74,9 @@ var (
 	// ErrSpawnPermissionExceedsPolicy rejects a worker mode more permissive than
 	// the project's role setting or an orchestrator parent's mode.
 	ErrSpawnPermissionExceedsPolicy = errors.New("session: spawn permission exceeds the project or parent permission ceiling")
+	// ErrSpawnDepthExceeded rejects a spawn from a session that is already
+	// MaxWorkerDepth workers deep. The API maps it to a 400.
+	ErrSpawnDepthExceeded = errors.New("session: sub-workers cannot spawn sessions")
 	// ErrTerminalUnsupported means a terminal launch was requested for a
 	// harness that runs in Chat only. Unlike ports.ErrChatUnsupported it must
 	// not prompt a terminal retry. The API maps it to a 400.
@@ -1222,6 +1225,13 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 		}
 	}
 	if parent.ID != "" {
+		depth, err := m.workerDepth(ctx, parent)
+		if err != nil {
+			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
+		}
+		if depth >= MaxWorkerDepth {
+			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w: %s is %d workers deep (limit %d); do the work in that session, or report the need to its parent with ao report", ErrSpawnDepthExceeded, parent.ID, depth, MaxWorkerDepth)
+		}
 		parentPermission, isOrchestrator, err := m.inheritedSpawnPermissions(ctx, parent)
 		if err != nil {
 			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
@@ -2415,6 +2425,37 @@ func containsString(values []string, value string) bool {
 		}
 	}
 	return false
+}
+
+// MaxWorkerDepth is how many workers deep a delegation chain may go: an
+// orchestrator's worker may spawn sub-workers, and a sub-worker may not spawn
+// at all. Orchestrators on the chain do not count.
+const MaxWorkerDepth = 2
+
+// workerDepth counts the workers on rec's chain of parents, rec included.
+// The chain is read from the stored ParentID of each session; it ends at a
+// top-level session or at a parent that no longer exists.
+func (m *Manager) workerDepth(ctx context.Context, rec domain.SessionRecord) (int, error) {
+	depth := 0
+	seen := map[domain.SessionID]bool{}
+	for !seen[rec.ID] {
+		seen[rec.ID] = true
+		if rec.Kind == domain.KindWorker {
+			depth++
+		}
+		if rec.ParentID == "" {
+			break
+		}
+		parent, ok, err := m.store.GetSession(ctx, rec.ParentID)
+		if err != nil {
+			return 0, fmt.Errorf("load parent session %s: %w", rec.ParentID, err)
+		}
+		if !ok {
+			break
+		}
+		rec = parent
+	}
+	return depth, nil
 }
 
 // inheritedSpawnPermissions derives a worker override only from an
