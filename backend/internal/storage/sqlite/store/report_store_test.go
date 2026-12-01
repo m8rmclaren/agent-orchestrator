@@ -185,7 +185,7 @@ func TestReportStoreDurableBatchIdentityExcludesLaterReportsOnRetry(t *testing.T
 	}
 	create("first")
 	create("second")
-	claimed, err := s.ClaimPendingReportBatch(ctx, "ao", "token-1", now)
+	claimed, err := s.ClaimPendingReportBatch(ctx, "ao", []domain.SessionID{sess.ID}, "token-1", now)
 	if err != nil || len(claimed) != 2 || claimed[0].DeliveryBatchID == "" || claimed[0].DeliveryBatchID != claimed[1].DeliveryBatchID {
 		t.Fatalf("claimed = %+v, err = %v", claimed, err)
 	}
@@ -194,16 +194,68 @@ func TestReportStoreDurableBatchIdentityExcludesLaterReportsOnRetry(t *testing.T
 		t.Fatal(err)
 	}
 	create("later")
-	retried, err := s.ClaimPendingReportBatch(ctx, "ao", "token-2", now)
+	retried, err := s.ClaimPendingReportBatch(ctx, "ao", []domain.SessionID{sess.ID}, "token-2", now)
 	if err != nil || len(retried) != 2 || retried[0].DeliveryBatchID != batchID {
 		t.Fatalf("retried = %+v, err = %v", retried, err)
 	}
 	if _, err := s.AcknowledgeReportBatch(ctx, "ao", "token-2", now); err != nil {
 		t.Fatal(err)
 	}
-	next, err := s.ClaimPendingReportBatch(ctx, "ao", "token-3", now)
+	next, err := s.ClaimPendingReportBatch(ctx, "ao", []domain.SessionID{sess.ID}, "token-3", now)
 	if err != nil || len(next) != 1 || next[0].ID != "later" || next[0].DeliveryBatchID == batchID {
 		t.Fatalf("next = %+v, err = %v", next, err)
+	}
+}
+
+// Reports of one project can go to different recipients, so a claim covers only
+// the reporters it names. A batch whose reporters no longer share a recipient
+// is split, and each part keeps a delivery identity of its own.
+func TestReportStoreClaimsOnlyTheNamedReporters(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	seedProject(t, s, "ao")
+	child, err := s.CreateSession(ctx, sampleRecord("ao"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	top, err := s.CreateSession(ctx, sampleRecord("ao"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, rec := range []domain.ReportRecord{
+		{ID: "rpt_child", SessionID: child.ID},
+		{ID: "rpt_top", SessionID: top.ID},
+	} {
+		rec.ProjectID, rec.Message, rec.CreatedAt, rec.DeliveryState, rec.AvailableAt, rec.RepeatCount = "ao", rec.ID, now, domain.ReportPending, now, 1
+		if _, err := s.CreateReport(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pending, err := s.ListPendingReportsByProject(ctx, "ao")
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("pending = %+v, err = %v", pending, err)
+	}
+
+	both, err := s.ClaimPendingReportBatch(ctx, "ao", []domain.SessionID{child.ID, top.ID}, "token-both", now)
+	if err != nil || len(both) != 2 {
+		t.Fatalf("claimed = %+v, err = %v", both, err)
+	}
+	shared := both[0].DeliveryBatchID
+	if _, err := s.ReleaseReportBatch(ctx, "ao", "token-both", now, "refused"); err != nil {
+		t.Fatal(err)
+	}
+
+	split, err := s.ClaimPendingReportBatch(ctx, "ao", []domain.SessionID{child.ID}, "token-child", now)
+	if err != nil || len(split) != 1 || split[0].ID != "rpt_child" || split[0].DeliveryBatchID == shared || split[0].DeliveryBatchID == "" {
+		t.Fatalf("child claim = %+v, err = %v; want only the child's report under a new batch", split, err)
+	}
+	rest, err := s.ClaimPendingReportBatch(ctx, "ao", []domain.SessionID{top.ID}, "token-top", now)
+	if err != nil || len(rest) != 1 || rest[0].ID != "rpt_top" || rest[0].DeliveryBatchID != shared {
+		t.Fatalf("top claim = %+v, err = %v; want the remaining report under its batch", rest, err)
+	}
+	if none, err := s.ClaimPendingReportBatch(ctx, "ao", []domain.SessionID{child.ID, top.ID}, "token-none", now); err != nil || len(none) != 0 {
+		t.Fatalf("claimed again = %+v, err = %v", none, err)
 	}
 }
 
@@ -261,7 +313,7 @@ func TestReportStoreDeferredBatchYieldsScheduleToOtherProjects(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if claimed, err := s.ClaimPendingReportBatch(ctx, "ao", "token-1", now); err != nil || len(claimed) != 1 {
+	if claimed, err := s.ClaimPendingReportBatch(ctx, "ao", []domain.SessionID{refusing.ID}, "token-1", now); err != nil || len(claimed) != 1 {
 		t.Fatalf("claimed = %+v, err = %v", claimed, err)
 	}
 	if _, err := s.DeferReportBatch(ctx, "ao", "token-1", now.Add(5*time.Second), "composer is not empty"); err != nil {
@@ -312,7 +364,7 @@ func TestReportStoreListsPendingReportsOfDoneProjects(t *testing.T) {
 	if err != nil || len(done) != 2 || done[0].ID != "rpt_done" || done[1].ID != "rpt_checkpoint" || done[0].SessionID != sess.ID {
 		t.Fatalf("pending reports of done projects=%+v err=%v", done, err)
 	}
-	if _, err := s.ClaimPendingReportBatch(ctx, sess.ProjectID, "token", now); err != nil {
+	if _, err := s.ClaimPendingReportBatch(ctx, sess.ProjectID, []domain.SessionID{sess.ID}, "token", now); err != nil {
 		t.Fatal(err)
 	}
 	if done, err = s.ListPendingReportsOfDoneProjects(ctx); err != nil || len(done) != 0 {
@@ -336,7 +388,7 @@ func TestReportStoreFailBatchTransitionsToTerminalFailed(t *testing.T) {
 	if _, err := s.CreateReport(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
-	claimed, err := s.ClaimPendingReportBatch(ctx, "ao", "token-fail", now)
+	claimed, err := s.ClaimPendingReportBatch(ctx, "ao", []domain.SessionID{sess.ID}, "token-fail", now)
 	if err != nil || len(claimed) != 1 {
 		t.Fatalf("claim = %+v err = %v", claimed, err)
 	}

@@ -1949,6 +1949,90 @@ func TestSpawn_InheritsChatOrchestratorPermissions(t *testing.T) {
 	}
 }
 
+func TestSpawn_RecordsParentOnlyFromTheSameProject(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		parent domain.SessionID
+		want   domain.SessionID
+	}{
+		{"worker in the project", "mer-0", "mer-0"},
+		{"orchestrator in the project", "mer-orch", "mer-orch"},
+		{"session of another project", "other-0", ""},
+		{"unknown session", "mer-missing", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, st, _, _ := newManager()
+			st.sessions["mer-0"] = domain.SessionRecord{ID: "mer-0", ProjectID: "mer", Kind: domain.KindWorker}
+			st.sessions["mer-orch"] = domain.SessionRecord{ID: "mer-orch", ProjectID: "mer", Kind: domain.KindOrchestrator}
+			st.sessions["other-0"] = domain.SessionRecord{ID: "other-0", ProjectID: "other", Kind: domain.KindWorker}
+			rec, _, _, err := m.Spawn(ctx, ports.SpawnConfig{
+				ProjectID: "mer", Kind: domain.KindWorker, ParentSessionID: tc.parent,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored, ok, err := st.GetSession(ctx, rec.ID)
+			if err != nil || !ok {
+				t.Fatalf("load spawned session: %v %v", ok, err)
+			}
+			if rec.ParentID != tc.want || stored.ParentID != tc.want {
+				t.Fatalf("parent = %q (stored %q), want %q", rec.ParentID, stored.ParentID, tc.want)
+			}
+		})
+	}
+}
+
+func TestSpawn_CapsWorkerDepth(t *testing.T) {
+	orchestrator := domain.SessionRecord{ID: "mer-orch", ProjectID: "mer", Kind: domain.KindOrchestrator}
+	worker := domain.SessionRecord{ID: "mer-w", ProjectID: "mer", Kind: domain.KindWorker, ParentID: "mer-orch"}
+	subWorker := domain.SessionRecord{ID: "mer-sub", ProjectID: "mer", Kind: domain.KindWorker, ParentID: "mer-w"}
+	topLevel := domain.SessionRecord{ID: "mer-top", ProjectID: "mer", Kind: domain.KindWorker}
+	// An orchestrator spawned by a worker does not add a level for its workers.
+	nestedOrchestrator := domain.SessionRecord{ID: "mer-norch", ProjectID: "mer", Kind: domain.KindOrchestrator, ParentID: "mer-top"}
+	underNested := domain.SessionRecord{ID: "mer-un", ProjectID: "mer", Kind: domain.KindWorker, ParentID: "mer-norch"}
+	cycleA := domain.SessionRecord{ID: "mer-a", ProjectID: "mer", Kind: domain.KindWorker, ParentID: "mer-b"}
+	cycleB := domain.SessionRecord{ID: "mer-b", ProjectID: "mer", Kind: domain.KindWorker, ParentID: "mer-a"}
+	for _, tc := range []struct {
+		name    string
+		parent  domain.SessionID
+		refused bool
+	}{
+		{"orchestrator parent", "mer-orch", false},
+		{"worker under an orchestrator", "mer-w", false},
+		{"top-level worker", "mer-top", false},
+		{"orchestrators on the chain do not count", "mer-norch", false},
+		{"sub-worker", "mer-sub", true},
+		{"worker two levels under a worker through an orchestrator", "mer-un", true},
+		{"cyclic chain ends", "mer-a", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, st, rt, _ := newManager()
+			for _, rec := range []domain.SessionRecord{orchestrator, worker, subWorker, topLevel, nestedOrchestrator, underNested, cycleA, cycleB} {
+				st.sessions[rec.ID] = rec
+			}
+			before := len(st.sessions)
+			rec, _, _, err := m.Spawn(ctx, ports.SpawnConfig{
+				ProjectID: "mer", Kind: domain.KindWorker, ParentSessionID: tc.parent,
+			})
+			if !tc.refused {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rec.ParentID != tc.parent {
+					t.Fatalf("parent = %q, want %q", rec.ParentID, tc.parent)
+				}
+				return
+			}
+			if !errors.Is(err, ErrSpawnDepthExceeded) {
+				t.Fatalf("spawn error = %v, want depth refusal", err)
+			}
+			if rt.created != 0 || len(st.sessions) != before {
+				t.Fatalf("refused spawn created runtimes = %d, sessions = %d (was %d)", rt.created, len(st.sessions), before)
+			}
+		})
+	}
+}
+
 func TestSpawn_IgnoresNonOrchestratorParent(t *testing.T) {
 	m, st, rt, _ := newManager()
 	st.sessions["mer-0"] = domain.SessionRecord{ID: "mer-0", ProjectID: "mer", Kind: domain.KindWorker}
@@ -7020,7 +7104,7 @@ func TestSpawnWorker_IncludesReviewCIAndPlanningInstructions(t *testing.T) {
 		"mark every thread you fixed as resolved",
 		"multiple PRs/MRs with CI failures or review comments",
 		"decide the order based on blockers, stack order, failing scope, and user priority",
-		"Do not use the agent runtime's built-in subagent or task-delegation tools",
+		"built-in subagent or task-delegation tools only for read-only research and search",
 		"For complex tasks, write a short implementation plan before editing",
 	} {
 		if !strings.Contains(systemPrompt, want) {
@@ -7063,6 +7147,55 @@ func TestSpawnWorker_AppendsActiveOrchestratorContact(t *testing.T) {
 	}
 	if strings.Contains(agent.lastLaunch.Prompt, "## Orchestrator Agent Coordination") {
 		t.Fatalf("orchestrator coordination must not be in the user prompt:\n%s", agent.lastLaunch.Prompt)
+	}
+}
+
+// A worker may delegate one level down. Its sub-worker coordinates with it
+// while it runs, cannot delegate further, and falls back to the orchestrator
+// once the parent ends.
+func TestSpawnWorker_PromptFollowsParentChain(t *testing.T) {
+	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Config: testRoleAgents()}
+	st.sessions["mer-orch"] = domain.SessionRecord{ID: "mer-orch", ProjectID: "mer", Kind: domain.KindOrchestrator}
+	agent := &recordingAgent{}
+	lookPath := func(string) (string, error) { return "/bin/true", nil }
+	m := New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: agent}, Workspace: &fakeWorkspace{}, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, LookPath: lookPath})
+
+	worker, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, ParentSessionID: "mer-orch", Prompt: "Build the feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerPrompt := agent.lastLaunch.SystemPrompt
+	if !strings.Contains(workerPrompt, "## Delegating to Sub-workers") || !strings.Contains(workerPrompt, "ao send --session mer-orch") {
+		t.Fatalf("orchestrator's worker prompt lacks delegation or its orchestrator:\n%s", workerPrompt)
+	}
+
+	child, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, ParentSessionID: worker.ID, Prompt: "Build one slice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	childPrompt := agent.lastLaunch.SystemPrompt
+	for _, want := range []string{"## Parent Worker Coordination", "ao send --session " + string(worker.ID), "cannot spawn sessions"} {
+		if !strings.Contains(childPrompt, want) {
+			t.Fatalf("sub-worker prompt missing %q:\n%s", want, childPrompt)
+		}
+	}
+	if strings.Contains(childPrompt, "## Delegating to Sub-workers") || strings.Contains(childPrompt, "ao send --session mer-orch") {
+		t.Fatalf("sub-worker prompt offers delegation or points at the orchestrator:\n%s", childPrompt)
+	}
+
+	ended := st.sessions[worker.ID]
+	ended.IsTerminated = true
+	st.sessions[worker.ID] = ended
+	restored, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", child.ID, worker.ID, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(restored, "## Parent Worker Coordination") || !strings.Contains(restored, "ao send --session mer-orch") {
+		t.Fatalf("prompt after the parent ended should point at the orchestrator:\n%s", restored)
+	}
+	if !strings.Contains(restored, "cannot spawn sessions") {
+		t.Fatalf("a sub-worker whose parent ended may still not spawn:\n%s", restored)
 	}
 }
 
@@ -7422,7 +7555,7 @@ func TestSystemPrompt_AppendsConfidentialityGuard(t *testing.T) {
 			lookPath := func(string) (string, error) { return "/bin/true", nil }
 			m := New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: &recordingAgent{}}, Workspace: &fakeWorkspace{}, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, LookPath: lookPath})
 
-			sp, err := m.buildSystemPrompt(ctx, tc.kind, "mer", "mer-1", "", false)
+			sp, err := m.buildSystemPrompt(ctx, tc.kind, "mer", "mer-1", "", "", false)
 			if err != nil {
 				t.Fatalf("buildSystemPrompt: %v", err)
 			}
@@ -7475,7 +7608,7 @@ func TestSystemPrompt_AppendsArtifactGuidance(t *testing.T) {
 		LookPath:  lookPath,
 	})
 
-	sp, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", "", false)
+	sp, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", "", "", false)
 	if err != nil {
 		t.Fatalf("buildSystemPrompt: %v", err)
 	}
@@ -7515,7 +7648,7 @@ func TestSystemPrompt_AppendsArtifactGuidance(t *testing.T) {
 	if strings.Contains(sp, "html_render") {
 		t.Fatalf("terminal session prompt names html_render:\n%s", sp)
 	}
-	chatPrompt, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", "", true)
+	chatPrompt, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", "", "", true)
 	if err != nil {
 		t.Fatalf("buildSystemPrompt chat: %v", err)
 	}
@@ -7549,7 +7682,7 @@ func TestSystemPrompt_OrchestratorGetsArtifactGuidance(t *testing.T) {
 	m := New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: &recordingAgent{}}, Workspace: &fakeWorkspace{}, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, DataDir: t.TempDir(), LookPath: lookPath})
 
 	for _, chat := range []bool{false, true} {
-		sp, err := m.buildSystemPrompt(ctx, domain.KindOrchestrator, "mer", "mer-orchestrator-2", "", chat)
+		sp, err := m.buildSystemPrompt(ctx, domain.KindOrchestrator, "mer", "mer-orchestrator-2", "", "", chat)
 		if err != nil {
 			t.Fatalf("buildSystemPrompt chat=%v: %v", chat, err)
 		}
@@ -7584,7 +7717,7 @@ func TestSystemPrompt_ArtifactRequestedOutput(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			sp, err := m.buildSystemPrompt(ctx, tc.kind, tc.projectID, "mer-7", tc.requestedOutput, tc.chat)
+			sp, err := m.buildSystemPrompt(ctx, tc.kind, tc.projectID, "mer-7", "", tc.requestedOutput, tc.chat)
 			if err != nil {
 				t.Fatalf("buildSystemPrompt: %v", err)
 			}
@@ -7604,6 +7737,36 @@ func TestSystemPrompt_ArtifactRequestedOutput(t *testing.T) {
 	}
 }
 
+func TestSystemPrompt_BranchRequestedOutput(t *testing.T) {
+	st := newFakeStore()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: t.TempDir(), Config: testRoleAgents()}
+	lookPath := func(string) (string, error) { return "/bin/true", nil }
+	m := New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: &recordingAgent{}}, Workspace: &fakeWorkspace{}, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, DataDir: t.TempDir(), LookPath: lookPath})
+	for _, tc := range []struct {
+		name string
+		kind domain.SessionKind
+		out  domain.RequestedOutput
+		want bool
+	}{
+		{"branch worker", domain.KindWorker, domain.RequestedOutputBranch, true},
+		{"ordinary worker", domain.KindWorker, "", false},
+		{"orchestrator ignores branch", domain.KindOrchestrator, domain.RequestedOutputBranch, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp, err := m.buildSystemPrompt(ctx, tc.kind, "mer", "mer-7", "", tc.out, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(sp, "## Branch Output"); got != tc.want {
+				t.Fatalf("branch output section present = %v, want %v:\n%s", got, tc.want, sp)
+			}
+			if tc.want && (!strings.Contains(sp, "Do not push, open a PR/MR") || !strings.Contains(sp, "ao report --done")) {
+				t.Fatalf("branch output section lacks its delivery rules:\n%s", sp)
+			}
+		})
+	}
+}
+
 func TestSystemPrompt_ArtifactRequestedOutputWithoutArtifactDir(t *testing.T) {
 	st := newFakeStore()
 	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: t.TempDir(), Config: testRoleAgents()}
@@ -7611,7 +7774,7 @@ func TestSystemPrompt_ArtifactRequestedOutputWithoutArtifactDir(t *testing.T) {
 	// No DataDir: artifactPrompt has no directory to name.
 	m := New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: &recordingAgent{}}, Workspace: &fakeWorkspace{}, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, LookPath: lookPath})
 
-	sp, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", domain.RequestedOutputArtifact, false)
+	sp, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", "", domain.RequestedOutputArtifact, false)
 	if err != nil {
 		t.Fatalf("buildSystemPrompt: %v", err)
 	}
@@ -12230,6 +12393,27 @@ func TestSendSemanticTUIDoesNotAcceptPaneWrite(t *testing.T) {
 	}
 }
 
+// A parent worker receives its sub-workers' reports through the same guarded
+// path as an orchestrator: nothing is written into a pane blocked on a decision.
+func TestSendSemanticTUIWorkerRecipientSkipsBlockedPane(t *testing.T) {
+	st := newFakeStore()
+	st.sessions["w1"] = pastStartupGate(domain.SessionRecord{
+		ID: "w1", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeTUI,
+		Activity: domain.Activity{State: domain.ActivityBlocked},
+		Metadata: domain.SessionMetadata{RuntimeLaunchID: "launch-1"},
+	})
+	msg := &fakeMessenger{}
+	m := newSendTestManager(t, semanticSignalingAgent{}, msg, st)
+	m.store = newFakeSemanticReceiptStore(st)
+
+	if err := m.SendSemantic(context.Background(), "w1", "Reports since your previous turn:", "report-batch:blocked"); err == nil {
+		t.Fatal("SendSemantic to a blocked pane succeeded")
+	}
+	if len(msg.msgs) != 0 {
+		t.Fatalf("pane writes = %d, want none into a blocked pane", len(msg.msgs))
+	}
+}
+
 func TestSendSemanticTUIReadsReceiptBeforeLaterOwnerExit(t *testing.T) {
 	const deliveryID = "report-batch:late123"
 	st := newFakeStore()
@@ -13717,6 +13901,75 @@ func TestSpawn_BaseBranchWithANamedBranchRequiresItToBeNew(t *testing.T) {
 	}
 	if ws.lastCfg.RequireNewBranch {
 		t.Fatal("a named branch without a base must not be required to be new")
+	}
+}
+
+// A worker's sub-worker starts from the worker's branch and delivers a branch
+// for the worker to merge, unless the spawn names its own base.
+func TestSpawn_SubWorkerDefaultsToParentBranchOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		parentKind domain.SessionKind
+		base       string
+		wantBase   string
+		wantOutput domain.RequestedOutput
+	}{
+		{"worker parent", domain.KindWorker, "", "orchestrator/mer-w/root", domain.RequestedOutputBranch},
+		{"worker parent with an explicit base", domain.KindWorker, "feat/other", "feat/other", ""},
+		{"orchestrator parent", domain.KindOrchestrator, "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newFakeStore()
+			st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: "/repo/mer", Config: testRoleAgents()}
+			st.sessions["mer-w"] = domain.SessionRecord{
+				ID: "mer-w", ProjectID: "mer", Kind: tc.parentKind,
+				Metadata: domain.SessionMetadata{Branch: "orchestrator/mer-w/root"},
+			}
+			agent := &recordingAgent{}
+			ws := &fakeWorkspace{}
+			lookPath := func(string) (string, error) { return "/bin/true", nil }
+			m := New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: agent}, Workspace: ws, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, DataDir: t.TempDir(), LookPath: lookPath})
+
+			rec, _, _, err := m.Spawn(ctx, ports.SpawnConfig{
+				ProjectID: "mer", Kind: domain.KindWorker, ParentSessionID: "mer-w", BaseBranch: tc.base, Prompt: "Split the parser",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ws.lastCfg.BaseBranch; got != tc.wantBase {
+				t.Fatalf("workspace base branch = %q, want %q", got, tc.wantBase)
+			}
+			if rec.RequestedOutput != tc.wantOutput || st.sessions[rec.ID].RequestedOutput != tc.wantOutput {
+				t.Fatalf("requested output = %q (stored %q), want %q", rec.RequestedOutput, st.sessions[rec.ID].RequestedOutput, tc.wantOutput)
+			}
+			branchOutput := tc.wantOutput == domain.RequestedOutputBranch
+			if got := strings.Contains(agent.lastLaunch.SystemPrompt, "## Branch Output"); got != branchOutput {
+				t.Fatalf("branch output section present = %v, want %v:\n%s", got, branchOutput, agent.lastLaunch.SystemPrompt)
+			}
+			stacked := strings.Contains(agent.lastLaunch.Prompt, "stacked on another pull request")
+			if stacked != (tc.base != "") {
+				t.Fatalf("stacked pull request note present = %v in task prompt:\n%s", stacked, agent.lastLaunch.Prompt)
+			}
+		})
+	}
+}
+
+// The base is the branch checked out in the parent's worktree, which may be a
+// topic branch rather than the session branch AO recorded for it.
+func TestSpawn_SubWorkerStartsFromParentCheckedOutBranch(t *testing.T) {
+	repo := newManagerGitRepo(t)
+	runManagerGit(t, repo, "checkout", "-b", "orchestrator/mer-w/parser")
+	m, st, _, ws := newManager()
+	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: repo, Config: testRoleAgents()}
+	st.sessions["mer-w"] = domain.SessionRecord{
+		ID: "mer-w", ProjectID: "mer", Kind: domain.KindWorker,
+		Metadata: domain.SessionMetadata{Branch: "orchestrator/mer-w/root", WorkspacePath: repo},
+	}
+	if _, _, _, err := m.Spawn(ctx, ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, ParentSessionID: "mer-w"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := ws.lastCfg.BaseBranch; got != "orchestrator/mer-w/parser" {
+		t.Fatalf("workspace base branch = %q, want the parent's checked-out branch", got)
 	}
 }
 

@@ -74,6 +74,9 @@ var (
 	// ErrSpawnPermissionExceedsPolicy rejects a worker mode more permissive than
 	// the project's role setting or an orchestrator parent's mode.
 	ErrSpawnPermissionExceedsPolicy = errors.New("session: spawn permission exceeds the project or parent permission ceiling")
+	// ErrSpawnDepthExceeded rejects a spawn from a session that is already
+	// MaxWorkerDepth workers deep. The API maps it to a 400.
+	ErrSpawnDepthExceeded = errors.New("session: sub-workers cannot spawn sessions")
 	// ErrTerminalUnsupported means a terminal launch was requested for a
 	// harness that runs in Chat only. Unlike ports.ErrChatUnsupported it must
 	// not prompt a terminal retry. The API maps it to a 400.
@@ -1179,6 +1182,41 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 	if standalone && cfg.Kind != domain.KindWorker {
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: standalone sessions must be workers")
 	}
+	// A parent is kept only when it is a session of this project. Any other
+	// reference is dropped here, so the rest of the spawn reads
+	// cfg.ParentSessionID as the validated parent.
+	var parent domain.SessionRecord
+	if cfg.ParentSessionID != "" {
+		found, ok, err := m.store.GetSession(ctx, cfg.ParentSessionID)
+		if err != nil {
+			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: load parent session %s: %w", cfg.ParentSessionID, err)
+		}
+		if ok && found.ProjectID == cfg.ProjectID {
+			parent = found
+		} else {
+			cfg.ParentSessionID = ""
+		}
+	}
+	if parent.ID != "" {
+		depth, err := m.workerDepth(ctx, parent)
+		if err != nil {
+			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
+		}
+		if depth >= MaxWorkerDepth {
+			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w: %s is %d workers deep (limit %d); do the work in that session, or report the need to its parent with ao report", ErrSpawnDepthExceeded, parent.ID, depth, MaxWorkerDepth)
+		}
+	}
+	// A worker's sub-worker starts from the branch the worker is on and hands
+	// its commits back as a branch the worker merges, unless the spawn names
+	// its own base.
+	if parent.Kind == domain.KindWorker && cfg.Kind == domain.KindWorker && projectKind == domain.ProjectKindSingleRepo && strings.TrimSpace(cfg.BaseBranch) == "" {
+		if branch := parentWorkBranch(ctx, parent); branch != "" {
+			cfg.BaseBranch = branch
+			if cfg.RequestedOutput == "" {
+				cfg.RequestedOutput = domain.RequestedOutputBranch
+			}
+		}
+	}
 	if projectKind == domain.ProjectKindScratch && strings.TrimSpace(cfg.Branch) != "" {
 		return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", ErrScratchBranchUnsupported)
 	}
@@ -1206,41 +1244,39 @@ func (m *Manager) Spawn(ctx context.Context, cfg ports.SpawnConfig) (result doma
 	if rolePermission := roleOverride(cfg.Kind, project.Config).AgentConfig.Permissions; rolePermission != "" {
 		projectPermission = rolePermission
 	}
-	if cfg.ParentSessionID != "" {
-		parentPermission, isOrchestrator, sameProject, err := m.inheritedSpawnPermissions(ctx, cfg.ProjectID, cfg.ParentSessionID)
+	if parent.ID != "" {
+		parentPermission, isOrchestrator, err := m.inheritedSpawnPermissions(ctx, parent)
 		if err != nil {
 			return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w", err)
 		}
-		if sameProject {
-			ceiling := projectPermission
-			if ceiling == "" && isOrchestrator {
-				ceiling = parentPermission
-				if ceiling == "" {
-					ceiling = ports.PermissionModeAuto
+		ceiling := projectPermission
+		if ceiling == "" && isOrchestrator {
+			ceiling = parentPermission
+			if ceiling == "" {
+				ceiling = ports.PermissionModeAuto
+			}
+		}
+		requested := cfg.AgentConfig.Permissions
+		if requested == "" && resolvedHarness == domain.HarnessUnreal {
+			requested = ports.PermissionModeBypassPermissions
+		}
+		if requested != "" && ceiling != "" {
+			allowed := false
+			for _, mode := range ports.PermissionModesStrictestFirst {
+				if mode == requested {
+					allowed = true
+					break
+				}
+				if mode == ceiling {
+					break
 				}
 			}
-			requested := cfg.AgentConfig.Permissions
-			if requested == "" && resolvedHarness == domain.HarnessUnreal {
-				requested = ports.PermissionModeBypassPermissions
+			if !allowed {
+				return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w: requested %q exceeds %q", ErrSpawnPermissionExceedsPolicy, requested, ceiling)
 			}
-			if requested != "" && ceiling != "" {
-				allowed := false
-				for _, mode := range ports.PermissionModesStrictestFirst {
-					if mode == requested {
-						allowed = true
-						break
-					}
-					if mode == ceiling {
-						break
-					}
-				}
-				if !allowed {
-					return domain.SessionRecord{}, 0, 0, fmt.Errorf("spawn: %w: requested %q exceeds %q", ErrSpawnPermissionExceedsPolicy, requested, ceiling)
-				}
-			}
-			if isOrchestrator && cfg.AgentConfig.Permissions == "" && projectPermission == "" {
-				cfg.AgentConfig.Permissions = parentPermission
-			}
+		}
+		if isOrchestrator && cfg.AgentConfig.Permissions == "" && projectPermission == "" {
+			cfg.AgentConfig.Permissions = parentPermission
 		}
 	}
 	// A per-project role override picks the harness when the spawn names none,
@@ -2404,38 +2440,101 @@ func containsString(values []string, value string) bool {
 	return false
 }
 
-// inheritedSpawnPermissions identifies an in-project parent and derives a
-// worker override only from an orchestrator. Saved Chat settings take precedence
-// over the orchestrator's starting permission mode.
-func (m *Manager) inheritedSpawnPermissions(ctx context.Context, projectID domain.ProjectID, parentID domain.SessionID) (domain.PermissionMode, bool, bool, error) {
+// workerCoordination derives where a worker sends its reports and messages,
+// and how it may delegate, from its stored chain of parents. The parent takes
+// them while it is a live worker; the orchestrator otherwise.
+func (m *Manager) workerCoordination(ctx context.Context, sessionID, parentID domain.SessionID, projectKind domain.ProjectKind) (string, workerDelegation, error) {
+	depth, err := m.workerDepth(ctx, domain.SessionRecord{ID: sessionID, Kind: domain.KindWorker, ParentID: parentID})
+	if err != nil {
+		return "", delegationAsk, err
+	}
+	delegation := delegationAsk
+	switch {
+	case depth >= MaxWorkerDepth:
+		delegation = delegationNone
+	case projectKind == domain.ProjectKindSingleRepo:
+		delegation = delegationSubWorkers
+	}
+	if parentID == "" {
+		return "", delegation, nil
+	}
 	parent, ok, err := m.store.GetSession(ctx, parentID)
 	if err != nil {
-		return "", false, false, fmt.Errorf("load parent session %s: %w", parentID, err)
+		return "", delegation, fmt.Errorf("load parent session %s: %w", parentID, err)
 	}
-	if !ok || parent.ProjectID != projectID {
-		return "", false, false, nil
+	if !ok || parent.Kind != domain.KindWorker || parent.IsTerminated || parent.Activity.State == domain.ActivityExited {
+		return "", delegation, nil
 	}
+	return string(parent.ID), delegation, nil
+}
+
+// parentWorkBranch is the branch checked out in the parent's worktree, or the
+// parent's recorded session branch when HEAD names no branch.
+func parentWorkBranch(ctx context.Context, parent domain.SessionRecord) string {
+	if path := strings.TrimSpace(parent.Metadata.WorkspacePath); path != "" {
+		if branch, ok := spawnGitSingleLine(ctx, path, "symbolic-ref", "--short", "-q", "HEAD"); ok {
+			return branch
+		}
+	}
+	return strings.TrimSpace(parent.Metadata.Branch)
+}
+
+// MaxWorkerDepth is how many workers deep a delegation chain may go: an
+// orchestrator's worker may spawn sub-workers, and a sub-worker may not spawn
+// at all. Orchestrators on the chain do not count.
+const MaxWorkerDepth = 2
+
+// workerDepth counts the workers on rec's chain of parents, rec included.
+// The chain is read from the stored ParentID of each session; it ends at a
+// top-level session or at a parent that no longer exists.
+func (m *Manager) workerDepth(ctx context.Context, rec domain.SessionRecord) (int, error) {
+	depth := 0
+	seen := map[domain.SessionID]bool{}
+	for !seen[rec.ID] {
+		seen[rec.ID] = true
+		if rec.Kind == domain.KindWorker {
+			depth++
+		}
+		if rec.ParentID == "" {
+			break
+		}
+		parent, ok, err := m.store.GetSession(ctx, rec.ParentID)
+		if err != nil {
+			return 0, fmt.Errorf("load parent session %s: %w", rec.ParentID, err)
+		}
+		if !ok {
+			break
+		}
+		rec = parent
+	}
+	return depth, nil
+}
+
+// inheritedSpawnPermissions derives a worker override only from an
+// orchestrator parent. Saved Chat settings take precedence over the
+// orchestrator's starting permission mode.
+func (m *Manager) inheritedSpawnPermissions(ctx context.Context, parent domain.SessionRecord) (domain.PermissionMode, bool, error) {
 	if parent.Kind != domain.KindOrchestrator {
 		// AO_SESSION_ID is available in every session, not only orchestrators.
 		// Workers do not provide an inherited mode, but the project's ceiling
 		// still applies to a worker-initiated spawn.
-		return "", false, true, nil
+		return "", false, nil
 	}
 	conversations, ok := m.store.(conversationSettingsStore)
 	if !ok {
-		return parent.Metadata.Permissions, true, true, nil
+		return parent.Metadata.Permissions, true, nil
 	}
-	conversation, err := conversations.ConversationForSession(ctx, parentID)
+	conversation, err := conversations.ConversationForSession(ctx, parent.ID)
 	if errors.Is(err, domain.ErrNoConversation) {
-		return parent.Metadata.Permissions, true, true, nil
+		return parent.Metadata.Permissions, true, nil
 	}
 	if err != nil {
-		return "", false, false, fmt.Errorf("load parent conversation %s: %w", parentID, err)
+		return "", false, fmt.Errorf("load parent conversation %s: %w", parent.ID, err)
 	}
 	if conversation.Settings.ApprovalMode != "" {
-		return conversation.Settings.ApprovalMode, true, true, nil
+		return conversation.Settings.ApprovalMode, true, nil
 	}
-	return parent.Metadata.Permissions, true, true, nil
+	return parent.Metadata.Permissions, true, nil
 }
 
 // loadProject loads the project record so spawn can resolve its per-project
@@ -4463,7 +4562,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
 	if !ok {
 		return RestoreResult{}, relaunchFailed("agent adapter", fmt.Errorf("%s %s: no agent adapter for harness %q", operation, rec.ID, rec.Harness))
 	}
-	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.RequestedOutput, false)
+	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.ParentID, rec.RequestedOutput, false)
 	if err != nil {
 		return RestoreResult{}, relaunchFailed("system prompt", fmt.Errorf("%s %s: system prompt: %w", operation, rec.ID, err))
 	}
@@ -7014,6 +7113,7 @@ func resolveTerminateOnPRMerge(cfg ports.SpawnConfig, projectConfig domain.Proje
 func seedRecordWithDefault(cfg ports.SpawnConfig, projectConfig domain.ProjectConfig, defaultPolicy *bool, now time.Time) domain.SessionRecord {
 	return domain.SessionRecord{
 		ProjectID:           cfg.ProjectID,
+		ParentID:            cfg.ParentSessionID,
 		IssueID:             cfg.IssueID,
 		AutomationRunID:     cfg.AutomationRunID,
 		ClientRequestID:     cfg.ClientRequestID,
@@ -7136,12 +7236,17 @@ func isDefaultDevDataDir(dataDir string) bool {
 }
 
 func buildPrompt(cfg ports.SpawnConfig) string {
+	base := cfg.BaseBranch
+	if cfg.RequestedOutput == domain.RequestedOutputBranch {
+		// The Branch Output section replaces the stacked pull request note.
+		base = ""
+	}
 	return buildTaskPrompt(taskPromptConfig{
 		Role:         promptRoleForKind(cfg.Kind),
 		Prompt:       cfg.Prompt,
 		IssueID:      string(cfg.IssueID),
 		IssueContext: cfg.IssueContext,
-		BaseBranch:   cfg.BaseBranch,
+		BaseBranch:   base,
 	})
 }
 
@@ -7284,7 +7389,7 @@ func (m *Manager) spawnTexts(ctx context.Context, cfg ports.SpawnConfig, session
 	}
 	// Decide attribution once, before the first prompt asks for the footer.
 	attr = m.recordSpawnAttribution(ctx, cfg.ProjectID, sessionID)
-	systemPrompt, err = m.buildSystemPrompt(ctx, cfg.Kind, cfg.ProjectID, sessionID, cfg.RequestedOutput, domain.NormalizeSessionMode(cfg.RequestedMode) == domain.SessionModeChat)
+	systemPrompt, err = m.buildSystemPrompt(ctx, cfg.Kind, cfg.ProjectID, sessionID, cfg.ParentSessionID, cfg.RequestedOutput, domain.NormalizeSessionMode(cfg.RequestedMode) == domain.SessionModeChat)
 	if err != nil {
 		return "", "", spawnAttribution{}, err
 	}
@@ -7297,8 +7402,9 @@ func (m *Manager) spawnTexts(ctx context.Context, cfg ports.SpawnConfig, session
 // that is active now, not the one from its original spawn.
 // buildSystemPrompt assembles the standing instructions. chat says whether the
 // agent runs as a chat session, the only mode with the html tools and ao render.
-// requestedOutput is the deliverable requested at spawn.
-func (m *Manager) buildSystemPrompt(ctx context.Context, kind domain.SessionKind, projectID domain.ProjectID, sessionID domain.SessionID, requestedOutput domain.RequestedOutput, chat bool) (string, error) {
+// requestedOutput is the deliverable requested at spawn, and parentID the
+// session's stored parent.
+func (m *Manager) buildSystemPrompt(ctx context.Context, kind domain.SessionKind, projectID domain.ProjectID, sessionID, parentID domain.SessionID, requestedOutput domain.RequestedOutput, chat bool) (string, error) {
 	project, err := m.loadProject(ctx, projectID)
 	if err != nil {
 		return "", err
@@ -7329,6 +7435,9 @@ func (m *Manager) buildSystemPrompt(ctx context.Context, kind domain.SessionKind
 			}
 			if ok {
 				cfg.OrchestratorSessionID = string(orchestratorID)
+			}
+			if cfg.ParentWorkerID, cfg.Delegation, err = m.workerCoordination(ctx, sessionID, parentID, project.Kind.WithDefault()); err != nil {
+				return "", err
 			}
 		}
 		rules, err := buildProjectRules(projectRulesConfig{
@@ -7379,6 +7488,9 @@ func (m *Manager) buildSystemPrompt(ctx context.Context, kind domain.SessionKind
 	}
 	if kind == domain.KindWorker && requestedOutput == domain.RequestedOutputArtifact {
 		cfg.AdditionalSections = append(cfg.AdditionalSections, artifactOutputPrompt)
+	}
+	if kind == domain.KindWorker && requestedOutput == domain.RequestedOutputBranch {
+		cfg.AdditionalSections = append(cfg.AdditionalSections, branchOutputPrompt)
 	}
 	cfg.TimeZone = userTimeZone(ctx, m.dataDir)
 	return buildSystemPromptText(cfg), nil
@@ -7606,6 +7718,15 @@ const artifactOutputPrompt = "## Artifact Output\n\n" +
 	"The initial deliverable for this session is an artifact. Write the finished deliverable as a file in the session artifact directory: HTML for visual work such as pages, dashboards, and diagrams; Markdown for documents. " +
 	"Do not commit the artifact deliverable to the git workspace. Do not push or open a PR/MR unless a later direct human instruction or authorized orchestrator scope update explicitly authorizes one in this same session. " +
 	"If the artifact request is unclear, ask the user what it should contain before writing it."
+
+// branchOutputPrompt is added for a worker spawned with the branch output kind,
+// by default a worker's sub-worker. The session that spawned it merges the
+// branch locally, so nothing is pushed.
+const branchOutputPrompt = "## Branch Output\n\n" +
+	"The deliverable for this session is the commits on its branch. The session that spawned you merges this branch into its own branch when you finish.\n\n" +
+	"- Commit your finished work on this session's branch, and leave nothing the task needs uncommitted.\n" +
+	"- Do not push, open a PR/MR, or merge into another branch unless a later direct human instruction explicitly asks for it in this session. This replaces the pull request steps elsewhere in these instructions.\n" +
+	"- Finish with `ao report --done --note <text>` naming your branch (`git branch --show-current`) and summarizing what you changed and how you verified it."
 
 func (m *Manager) cleanupSystemPromptDir(id domain.SessionID) {
 	dir := m.systemPromptDir(id)

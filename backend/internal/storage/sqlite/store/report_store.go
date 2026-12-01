@@ -119,27 +119,64 @@ func (s *Store) ListPendingReportsOfDoneProjects(ctx context.Context) ([]domain.
 	return out, nil
 }
 
-// ClaimPendingReportBatch atomically claims every pending report for a project.
-// A due, attention, or piggyback trigger therefore includes earlier batch work.
-func (s *Store) ClaimPendingReportBatch(ctx context.Context, projectID domain.ProjectID, token string, at time.Time) ([]domain.ReportRecord, error) {
-	if projectID == "" || token == "" || at.IsZero() {
+// ListPendingReportsByProject returns a project's pending reports in claim
+// order, without outputs. The coordinator reads it to find which reporters a
+// claim covers.
+func (s *Store) ListPendingReportsByProject(ctx context.Context, projectID domain.ProjectID) ([]domain.ReportRecord, error) {
+	rows, err := s.qr.ListPendingReportsByProject(ctx, string(projectID))
+	if err != nil {
+		return nil, fmt.Errorf("list pending reports of project %s: %w", projectID, err)
+	}
+	out := make([]domain.ReportRecord, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, reportFromGen(row))
+	}
+	return out, nil
+}
+
+// ClaimPendingReportBatch atomically claims the next batch of the given
+// reporters' pending reports in a project: the batch of their earliest
+// scheduled report, which takes in their other unbatched reports when it is
+// new. A due, attention, or piggyback trigger therefore includes earlier batch
+// work. A batch that also holds other reporters' reports, whose recipient has
+// since changed, is split: these reporters' reports move to a new batch, so
+// each part is delivered under its own idempotency key.
+func (s *Store) ClaimPendingReportBatch(ctx context.Context, projectID domain.ProjectID, reporters []domain.SessionID, token string, at time.Time) ([]domain.ReportRecord, error) {
+	if projectID == "" || len(reporters) == 0 || token == "" || at.IsZero() {
 		return nil, domain.ErrInvalidReport
+	}
+	sessionIDs := make([]string, len(reporters))
+	for i, id := range reporters {
+		sessionIDs[i] = string(id)
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	var rows []gen.Report
-	err := s.inTx(ctx, "claim project report batch", func(q *gen.Queries) error {
-		scheduled, err := q.ListPendingReportsByProjectSchedule(ctx, gen.ListPendingReportsByProjectScheduleParams{
-			ProjectID: string(projectID), Limit: 1,
+	err := s.inTx(ctx, "claim report batch", func(q *gen.Queries) error {
+		scheduled, err := q.ListPendingReportsByReportersSchedule(ctx, gen.ListPendingReportsByReportersScheduleParams{
+			ProjectID: string(projectID), SessionIds: sessionIDs,
 		})
 		if err != nil || len(scheduled) == 0 {
 			return err
 		}
-		batchID := scheduled[0].DeliveryBatchID
-		if batchID == "" {
+		from := scheduled[0].DeliveryBatchID
+		batchID := from
+		if from == "" {
 			batchID = "report-batch:" + scheduled[0].ID
+		} else {
+			shared, err := q.PendingBatchHasOtherReporters(ctx, gen.PendingBatchHasOtherReportersParams{
+				ProjectID: string(projectID), DeliveryBatchID: from, SessionIds: sessionIDs,
+			})
+			if err != nil {
+				return err
+			}
+			if shared {
+				batchID = "report-batch:" + token
+			}
+		}
+		if batchID != from {
 			if err := q.AssignPendingReportsToBatch(ctx, gen.AssignPendingReportsToBatchParams{
-				DeliveryBatchID: batchID, ProjectID: string(projectID),
+				DeliveryBatchID: batchID, ProjectID: string(projectID), FromBatchID: from, SessionIds: sessionIDs,
 			}); err != nil {
 				return err
 			}
@@ -151,7 +188,7 @@ func (s *Store) ClaimPendingReportBatch(ctx context.Context, projectID domain.Pr
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("claim project report batch: %w", err)
+		return nil, fmt.Errorf("claim report batch: %w", err)
 	}
 	return s.reportsWithOutputs(ctx, orderedReportRows(rows))
 }

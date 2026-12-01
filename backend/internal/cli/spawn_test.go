@@ -684,7 +684,13 @@ func TestSpawnStandaloneOmitsProject(t *testing.T) {
 	}
 }
 
-func TestRequestedOutputArtifactSetsRequestedOutput(t *testing.T) {
+func TestSpawnOutputSetsRequestedOutput(t *testing.T) {
+	for _, output := range []string{"artifact", "branch"} {
+		t.Run(output, func(t *testing.T) { testSpawnOutputSetsRequestedOutput(t, output) })
+	}
+}
+
+func testSpawnOutputSetsRequestedOutput(t *testing.T, output string) {
 	cfg := setConfigEnv(t)
 	var req map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -704,11 +710,11 @@ func TestRequestedOutputArtifactSetsRequestedOutput(t *testing.T) {
 	t.Cleanup(srv.Close)
 	writeRunFileFor(t, cfg, srv)
 
-	if _, errOut, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "spawn", "--standalone", "--agent", "codex", "--name", "Report", "--output", "artifact"); err != nil {
+	if _, errOut, err := executeCLI(t, Deps{ProcessAlive: func(int) bool { return true }}, "spawn", "--standalone", "--agent", "codex", "--name", "Report", "--output", output); err != nil {
 		t.Fatalf("spawn failed: %v stderr=%s", err, errOut)
 	}
-	if req["requestedOutput"] != "artifact" {
-		t.Fatalf("requestedOutput = %#v, want artifact; request=%#v", req["requestedOutput"], req)
+	if req["requestedOutput"] != output {
+		t.Fatalf("requestedOutput = %#v, want %s; request=%#v", req["requestedOutput"], output, req)
 	}
 }
 
@@ -718,7 +724,7 @@ func TestSpawnOutputRejectsInvalidUse(t *testing.T) {
 		args []string
 		want string
 	}{
-		{name: "unknown value", args: []string{"--output", "slides"}, want: `--output must be "artifact"`},
+		{name: "unknown value", args: []string{"--output", "slides"}, want: `--output must be "artifact" or "branch"`},
 		{name: "orchestrator", args: []string{"--output", "artifact", "--kind", "orchestrator"}, want: "--output is supported for worker sessions only"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

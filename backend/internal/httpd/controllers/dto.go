@@ -722,7 +722,8 @@ type SpawnSessionRequest struct {
 	Harness         domain.AgentHarness    `json:"harness,omitempty" enum:"claude-code,codex,aider,opencode,opencode-v2,grok,droid,amp,agy,crush,cursor,qwen,gemini,copilot,goose,auggie,continue,devin,cline,kimi,muse,kiro,kilocode,vibe,pi,kimchi,omp,fx,prime-agent,autohand,unreal-agent,codewhale,mimo-code,minimax-code,deepseek-harness,openhands,command-code,mastra-code,docker-agent,memcode,hermes,stakpak,open-interpreter,tau"`
 	Branch          string                 `json:"branch,omitempty"`
 	// BaseBranch starts the session's branch from this branch instead of the
-	// project's default, to stack its work on another pull request.
+	// project's default, to stack its work on another pull request. Omitted
+	// for a worker's sub-worker, it defaults to the worker's current branch.
 	BaseBranch string `json:"baseBranch,omitempty" maxLength:"255"`
 	// Mode picks the conversation controller: chat talks to the agent over a
 	// structured connection, tui opens the agent's native terminal interface.
@@ -751,9 +752,11 @@ type SpawnSessionRequest struct {
 	AutoCompactWindow string `json:"autoCompactWindow,omitempty" enum:"200k,500k,1m,off"`
 
 	// RequestedOutput asks for a specific deliverable. artifact tells the worker to
-	// write a file in its artifact directory instead of opening a PR. Omitted is
-	// the ordinary task flow.
-	RequestedOutput domain.RequestedOutput `json:"requestedOutput,omitempty" enum:"artifact"`
+	// write a file in its artifact directory instead of opening a PR. branch tells
+	// it to commit on its local branch for the spawning session to merge, without
+	// pushing or opening a PR. Omitted is the ordinary task flow, except that a
+	// worker's sub-worker spawned without baseBranch defaults to branch.
+	RequestedOutput domain.RequestedOutput `json:"requestedOutput,omitempty" enum:"artifact,branch"`
 
 	// DisplayName is the sidebar label for the session, capped at 100 characters.
 	// `ao spawn --name` always sets it; other clients (e.g. the desktop new-task

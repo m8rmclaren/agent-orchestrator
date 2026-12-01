@@ -90,13 +90,20 @@ const (
 // task flow; it does not change derived status or the Kanban column.
 type RequestedOutput string
 
-// RequestedOutputArtifact asks the agent to deliver a file in the session's
-// artifact directory instead of a pull request.
-const RequestedOutputArtifact RequestedOutput = "artifact"
+// Requested output kinds.
+const (
+	// RequestedOutputArtifact asks the agent to deliver a file in the
+	// session's artifact directory instead of a pull request.
+	RequestedOutputArtifact RequestedOutput = "artifact"
+	// RequestedOutputBranch asks the agent to deliver its commits on its
+	// local branch, for the worker that spawned it to merge, instead of
+	// pushing or opening a pull request.
+	RequestedOutputBranch RequestedOutput = "branch"
+)
 
 // Valid reports whether k is empty or a known output kind.
 func (k RequestedOutput) Valid() bool {
-	return k == "" || k == RequestedOutputArtifact
+	return k == "" || k == RequestedOutputArtifact || k == RequestedOutputBranch
 }
 
 // HasPR reports whether a session's output includes a claimed/observed PR.
@@ -443,6 +450,10 @@ type SessionRecord struct {
 	IssueID                IssueID      `json:"issueId,omitempty"`
 	Kind                   SessionKind  `json:"kind"`
 	Harness                AgentHarness `json:"harness,omitempty"`
+	// ParentID is the session that spawned this one through `ao spawn`. It is
+	// set once at spawn, only when the parent exists in the same project, and
+	// never changes. Empty for a top-level session.
+	ParentID SessionID `json:"-"`
 	// ReviewerHarness is this session's preferred reviewer. Empty delegates to
 	// the project configuration.
 	ReviewerHarness   ReviewerHarness `json:"reviewerHarness,omitempty" enum:"claude-code,codex,copilot,cursor,kilocode,opencode,opencode-v2,kiro,pi,agy,devin,droid,kimi,kimchi,muse,amp,aider,grok,crush,auggie,cline,autohand"`
@@ -494,7 +505,7 @@ type SessionRecord struct {
 	OutputType         SessionOutputType `json:"outputType" enum:"none,pr,artifact,pr_artifact"`
 	// RequestedOutput is the deliverable requested at spawn. It is fixed after
 	// insertion so restore and agent switching rebuild the same worker prompt.
-	RequestedOutput RequestedOutput `json:"requestedOutput,omitempty" enum:"artifact"`
+	RequestedOutput RequestedOutput `json:"requestedOutput,omitempty" enum:"artifact,branch"`
 	Metadata        SessionMetadata `json:"-"`
 	// CleanupGeneration is a monotonic counter bumped each time the session is
 	// un-terminated (spawn/restore). The terminal-resource reconciler stamps its

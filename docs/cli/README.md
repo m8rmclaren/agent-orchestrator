@@ -198,13 +198,15 @@ success. `--note` and free-form text are each limited to 1000 characters.
 Checkpoints, free-form messages, and output-only reports batch until
 another flush or the first report's one-hour fallback. The first `--done`
 report opens a five-minute settlement window. AO tries to deliver the batch about 15
-seconds after no other worker of the project is still working, and at the
-latest when the window closes. `--needs-input` delivers
+seconds after no other worker reporting to the same session is still working,
+and at the latest when the window closes. `--needs-input` delivers
 immediately without interrupting current orchestrator work. `--stuck` requests
 an interrupt at most once per worker every three minutes and coalesces equal
-repeats. Reports route to the active project orchestrator at each attempt and
-remain pending when none is active. AO never spawns an orchestrator to deliver
-a report.
+repeats. Each attempt routes a report to the worker that spawned its reporter
+while that parent is live (not terminated and its agent not exited), otherwise
+to the active project orchestrator, and leaves it pending when neither exists.
+The recipient is derived at each attempt and never stored. AO never spawns an
+orchestrator to deliver a report.
 
 Scheduled delivery and exact same-turn user-message piggyback use Chat's
 durable semantic message boundary. Supported TUIs acknowledge delivery only

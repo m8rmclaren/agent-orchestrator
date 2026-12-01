@@ -154,7 +154,7 @@ func TestSkillsForAnAgentThatTakesNoFolder(t *testing.T) {
 		t.Helper()
 		rec.Harness = harness
 		store.sessions[rec.ID] = rec
-		text, err := m.buildSystemPrompt(context.Background(), domain.KindWorker, rec.ProjectID, rec.ID, "", false)
+		text, err := m.buildSystemPrompt(context.Background(), domain.KindWorker, rec.ProjectID, rec.ID, "", "", false)
 		if err != nil {
 			t.Fatal(err)
 		}

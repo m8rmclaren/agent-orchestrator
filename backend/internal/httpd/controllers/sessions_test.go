@@ -2272,13 +2272,15 @@ func TestSessionsAPI_OrchestratorRejectsUnknownApprovalMode(t *testing.T) {
 	assertErrorCode(t, body, status, http.StatusBadRequest, "INVALID_APPROVAL_MODE")
 }
 
-func TestSessionsAPI_SpawnAcceptsArtifactRequestedOutput(t *testing.T) {
+func TestSessionsAPI_SpawnAcceptsKnownRequestedOutput(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		body string
+		want domain.RequestedOutput
 	}{
-		{name: "project", body: `{"projectId":"ao","kind":"worker","harness":"codex","requestedOutput":"artifact","displayName":"New artifact"}`},
-		{name: "standalone", body: `{"kind":"worker","harness":"codex","requestedOutput":"artifact","displayName":"New artifact"}`},
+		{name: "project", body: `{"projectId":"ao","kind":"worker","harness":"codex","requestedOutput":"artifact","displayName":"New artifact"}`, want: domain.RequestedOutputArtifact},
+		{name: "standalone", body: `{"kind":"worker","harness":"codex","requestedOutput":"artifact","displayName":"New artifact"}`, want: domain.RequestedOutputArtifact},
+		{name: "branch", body: `{"projectId":"ao","kind":"worker","harness":"codex","requestedOutput":"branch","displayName":"Sub-task"}`, want: domain.RequestedOutputBranch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := newFakeSessionService()
@@ -2288,8 +2290,8 @@ func TestSessionsAPI_SpawnAcceptsArtifactRequestedOutput(t *testing.T) {
 			if status != http.StatusCreated {
 				t.Fatalf("status = %d, want 201; body=%s", status, body)
 			}
-			if svc.lastSpawn.RequestedOutput != domain.RequestedOutputArtifact {
-				t.Fatalf("RequestedOutput = %q, want artifact", svc.lastSpawn.RequestedOutput)
+			if svc.lastSpawn.RequestedOutput != tc.want {
+				t.Fatalf("RequestedOutput = %q, want %q", svc.lastSpawn.RequestedOutput, tc.want)
 			}
 		})
 	}

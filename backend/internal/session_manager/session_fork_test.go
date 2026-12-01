@@ -221,14 +221,14 @@ func TestForkPromptSurvivesRestore(t *testing.T) {
 	m.store = lineageStore{fakeStore: st, forks: map[domain.SessionID]domain.SessionFork{
 		"mer-5": {ForkSessionID: "mer-5", SourceSessionID: "mer-0", SourceTitle: "Fix login"},
 	}}
-	prompt, err := m.buildSystemPrompt(context.Background(), domain.KindWorker, "mer", "mer-5", "", false)
+	prompt, err := m.buildSystemPrompt(context.Background(), domain.KindWorker, "mer", "mer-5", "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(prompt, "fork of Orchestrator session mer-0") {
 		t.Fatalf("restored fork lost its fork instructions:\n%s", prompt)
 	}
-	plain, err := m.buildSystemPrompt(context.Background(), domain.KindWorker, "mer", "mer-6", "", false)
+	plain, err := m.buildSystemPrompt(context.Background(), domain.KindWorker, "mer", "mer-6", "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -853,7 +853,7 @@ func TestForkPromptNamesTheOriginalsWorktree(t *testing.T) {
 
 	st.sessions["mer-0"] = domain.SessionRecord{ID: "mer-0", ProjectID: "mer", Metadata: domain.SessionMetadata{WorkspacePath: "/worktrees/mer-0"}}
 	m.store = lineageStore{fakeStore: st, forks: map[domain.SessionID]domain.SessionFork{"mer-5": {ForkSessionID: "mer-5", SourceSessionID: "mer-0"}}}
-	restored, err := m.buildSystemPrompt(context.Background(), domain.KindWorker, "mer", "mer-5", "", false)
+	restored, err := m.buildSystemPrompt(context.Background(), domain.KindWorker, "mer", "mer-5", "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

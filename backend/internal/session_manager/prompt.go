@@ -44,7 +44,25 @@ type systemPromptConfig struct {
 	// TimeZone is the user's IANA zone name; empty omits the section.
 	TimeZone           string
 	AdditionalSections []string
+	// ParentWorkerID is the live worker that spawned this worker. While it
+	// runs, it takes this worker's reports and messages instead of the
+	// orchestrator.
+	ParentWorkerID string
+	// Delegation is how this worker may get parallel help.
+	Delegation workerDelegation
 }
+
+// workerDelegation is how a worker may get parallel help.
+type workerDelegation int
+
+const (
+	// delegationAsk asks the orchestrator, or the human, for more workers.
+	delegationAsk workerDelegation = iota
+	// delegationSubWorkers lets the worker spawn its own sub-workers.
+	delegationSubWorkers
+	// delegationNone is a sub-worker at MaxWorkerDepth, which cannot spawn.
+	delegationNone
+)
 
 // projectRulesConfig loads standing rules text plus an optional repo-relative
 // rules file. It backs both AgentRules/AgentRulesFile (worker role) and
@@ -107,9 +125,12 @@ func buildSystemPromptText(cfg systemPromptConfig) string {
 			break
 		}
 		orchestratorID := strings.TrimSpace(cfg.OrchestratorSessionID)
-		sections = append(sections, workerSystemPrompt(cfg.Project, orchestratorID != ""))
-		if orchestratorID != "" {
-			sections = append(sections, workerOrchestratorPrompt(orchestratorID))
+		sections = append(sections, workerSystemPrompt(cfg))
+		if coordination := workerCoordinationPrompt(strings.TrimSpace(cfg.ParentWorkerID), orchestratorID); coordination != "" {
+			sections = append(sections, coordination)
+		}
+		if cfg.Delegation == delegationSubWorkers {
+			sections = append(sections, workerDelegationPrompt())
 		}
 		if strings.TrimSpace(cfg.Project.Repo) != "" {
 			sections = append(sections, workerNativeReviewPrompt(cfg.Project, orchestratorID != ""))
@@ -312,7 +333,17 @@ Your job is to coordinate work, not to perform implementation. Keep the project 
 %s`, projectName(project), project.ID, project.ID, project.ID, projectContextSection(project))
 }
 
-func workerSystemPrompt(project promptProject, hasOrchestrator bool) string {
+func workerSystemPrompt(cfg systemPromptConfig) string {
+	project := cfg.Project
+	hasOrchestrator := strings.TrimSpace(cfg.OrchestratorSessionID) != ""
+	// coordinator is the session this worker reports to, if any.
+	coordinator, reportsTo := "", "the active project orchestrator"
+	switch {
+	case strings.TrimSpace(cfg.ParentWorkerID) != "":
+		coordinator, reportsTo = "the worker that spawned you", "the worker that spawned you, or to the project orchestrator once that worker has ended"
+	case hasOrchestrator:
+		coordinator = "the orchestrator"
+	}
 	taskSourceRules := `## Task Source and PR/MR Behavior
 
 - Treat the explicit task description, provider issue context, or claimed PR/MR context as the source of truth for this session.
@@ -341,9 +372,16 @@ func workerSystemPrompt(project promptProject, hasOrchestrator bool) string {
 - Do not invent issue, PR, or MR requirements when no remote or SCM provider is available.
 - Clearly report what changed, what was verified, and any remaining risks.`
 	}
-	parallelHelpRules := "- If parallel help is needed for CI or review follow-up and an orchestrator is attached to this project, ask it to spawn additional worker sessions instead of delegating inside the runtime.\n- If no orchestrator is attached, continue serially and report the need for additional workers to the human."
-	if hasOrchestrator {
-		parallelHelpRules = "- If parallel help is needed for CI or review follow-up, ask the orchestrator to spawn additional worker sessions instead of using the agent runtime's built-in subagent or task-delegation tools."
+	var parallelHelpRules string
+	switch {
+	case cfg.Delegation == delegationSubWorkers:
+		parallelHelpRules = "- To split independent parts of the task across parallel sessions, spawn sub-workers as described in Delegating to Sub-workers."
+	case cfg.Delegation == delegationNone:
+		parallelHelpRules = "- This session is a sub-worker and cannot spawn sessions. If the task needs more parallel help, report it with `ao report --needs-input`."
+	case hasOrchestrator:
+		parallelHelpRules = "- If parallel help is needed for CI or review follow-up, ask the orchestrator to spawn additional worker sessions."
+	default:
+		parallelHelpRules = "- If parallel help is needed for CI or review follow-up and an orchestrator is attached to this project, ask it to spawn additional worker sessions.\n- If no orchestrator is attached, continue serially and report the need for additional workers to the human."
 	}
 	return fmt.Sprintf(`## Worker Role
 
@@ -362,7 +400,7 @@ Your job is to complete the assigned task in this workspace. For implementation,
 
 ## Worker Reports
 
-Use `+"`ao report`"+` to persist meaningful progress for the active project orchestrator. `+"`AO_SESSION_ID`"+` selects this worker automatically.
+Use `+"`ao report`"+` to persist meaningful progress. Orchestrator delivers your reports to %s. `+"`AO_SESSION_ID`"+` selects this worker automatically.
 
 - After a meaningful milestone, run `+"`ao report --checkpoint --note <text>`"+`.
 - When a decision or missing input blocks progress, run `+"`ao report --needs-input --note <text>`"+`.
@@ -384,7 +422,7 @@ Use `+"`ao report`"+` to persist meaningful progress for the active project orch
 
 - When you address PR/MR review comments, address each relevant thread, push the fix, and mark every thread you fixed as resolved when the platform supports it.
 - If this session owns multiple PRs/MRs with CI failures or review comments, inspect all actionable items first, decide the order based on blockers, stack order, failing scope, and user priority, then work through them in that order.
-- Do not use the agent runtime's built-in subagent or task-delegation tools. Complete the assigned task in this Orchestrator-managed session only.
+- Use the agent runtime's built-in subagent or task-delegation tools only for read-only research and search, never to edit files or carry out the task.
 %s
 - For complex tasks, write a short implementation plan before editing. Keep the plan focused, then implement and update the plan if the work changes materially.
 
@@ -392,18 +430,19 @@ Use `+"`ao report`"+` to persist meaningful progress for the active project orch
 
 %s
 
-%s`, taskSourceRules, parallelHelpRules, workerBackgroundWorkRules(hasOrchestrator), repoRules, projectContextSection(project))
+%s`, reportsTo, taskSourceRules, parallelHelpRules, workerBackgroundWorkRules(coordinator), repoRules, projectContextSection(project))
 }
 
 // workerBackgroundWorkRules keep Monitor and background tasks available to a
 // worker, say when it may end a turn waiting on them, and end a task's
-// monitors with its final report.
-func workerBackgroundWorkRules(hasOrchestrator bool) string {
+// monitors with its final report. coordinator is the session it reports to,
+// or empty when it reports to the human.
+func workerBackgroundWorkRules(coordinator string) string {
 	finalReport := "tell the human the outcome"
 	stopWhen := "after you have told the human the outcome"
-	if hasOrchestrator {
+	if coordinator != "" {
 		finalReport = "send your final report (`ao report --done`)"
-		stopWhen = "when the orchestrator asks, and on your own after your final report"
+		stopWhen = "when " + coordinator + " asks, and on your own after your final report"
 	}
 	return `## Background Work and Monitoring
 
@@ -448,14 +487,41 @@ How it works:
 - Orchestrator's review is internal. An Orchestrator approval is not a GitHub approval: it does not satisfy required or independent-account reviews or branch protection, and it never authorizes merging. Do not try to approve your own PR or work around branch protection; report what is still required to the human.`
 }
 
-func workerOrchestratorPrompt(orchestratorID string) string {
-	return fmt.Sprintf(`## Orchestrator Agent Coordination
+// workerCoordinationPrompt names the session a worker messages: the live
+// worker that spawned it, otherwise the project's active orchestrator.
+func workerCoordinationPrompt(parentWorkerID, orchestratorID string) string {
+	switch {
+	case parentWorkerID != "":
+		return fmt.Sprintf(`## Parent Worker Coordination
+
+This session is a sub-worker of %s, the worker that spawned it. Your reports go to that worker.
+
+Message it only for true blockers, cross-session coordination, or decisions you cannot resolve locally:
+
+`+"`ao send --session %s --message \"<your message>\"`", parentWorkerID, parentWorkerID)
+	case orchestratorID != "":
+		return fmt.Sprintf(`## Orchestrator Agent Coordination
 
 An active orchestrator session exists for this project.
 
 Message it only for true blockers, cross-session coordination, or decisions you cannot resolve locally:
 
 `+"`ao send --session %s --message \"<your message>\"`", orchestratorID)
+	}
+	return ""
+}
+
+// workerDelegationPrompt teaches a worker that may spawn sub-workers how to
+// split its task and take the work back.
+func workerDelegationPrompt() string {
+	return `## Delegating to Sub-workers
+
+When this task splits into independent slices that can run in parallel, you may hand them to sub-workers: Orchestrator sessions that each get their own worktree, branched from the branch you have checked out.
+
+- Spawn one sub-worker per independent slice with ` + "`ao spawn --name <name> --prompt <brief>`" + `. It starts from your branch's last commit, so commit what a slice depends on first. Write each brief so it stands alone, and keep work you can finish quickly yourself.
+- A sub-worker commits on its own branch without pushing. Its reports, ending with ` + "`ao report --done`" + ` naming that branch, arrive in this session as new messages, so you may end your turn while sub-workers work. Sub-workers cannot spawn sessions.
+- Merge each finished branch into yours with ` + "`git merge <branch>`" + `, resolve any conflicts, and verify the combined result before you report or open a PR.
+- Once a sub-worker's branch is merged, end it with ` + "`ao session kill <session-id>`" + `.`
 }
 
 // workerMultiPRPrompt tells a worker to claim each PR it opens and explains

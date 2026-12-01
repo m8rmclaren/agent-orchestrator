@@ -26,9 +26,11 @@ type SpawnConfig struct {
 	// ClientRequestID and hash identify one optional interactive create request.
 	ClientRequestID   string
 	ClientRequestHash string
-	// ParentSessionID identifies the AO orchestrator that requested this worker
-	// through `ao spawn`. The daemon validates this reference and derives any
-	// inherited settings itself; callers never supply an inherited policy.
+	// ParentSessionID identifies the AO session, orchestrator or worker, that
+	// requested this session through `ao spawn`. The daemon validates this
+	// reference, records it as the session's parent only when it names a
+	// session of the same project, and derives any inherited settings itself;
+	// callers never supply an inherited policy.
 	ParentSessionID domain.SessionID
 	// CreatedBy names an unattended source the daemon cannot infer from the
 	// other fields (tracker intake sets automation). Empty derives it: an

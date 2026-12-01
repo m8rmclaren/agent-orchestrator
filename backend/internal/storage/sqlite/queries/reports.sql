@@ -34,11 +34,17 @@ WHERE delivery_state = 'pending'
 ORDER BY available_at, created_at, id
 LIMIT ?;
 
--- name: ListPendingReportsByProjectSchedule :many
+-- name: ListPendingReportsByProject :many
 SELECT * FROM reports
 WHERE project_id = ? AND delivery_state = 'pending'
+ORDER BY available_at, created_at, id;
+
+-- name: ListPendingReportsByReportersSchedule :many
+SELECT * FROM reports
+WHERE project_id = sqlc.arg(project_id) AND delivery_state = 'pending'
+  AND session_id IN (sqlc.slice('session_ids'))
 ORDER BY available_at, created_at, id
-LIMIT ?;
+LIMIT 1;
 
 -- name: ListPendingReportsOfDoneProjects :many
 SELECT * FROM reports
@@ -48,10 +54,21 @@ WHERE delivery_state = 'pending' AND project_id IN (
 ORDER BY project_id, available_at, created_at, id;
 
 -- name: AssignPendingReportsToBatch :exec
+-- Moves the reporters' pending reports of one batch ('' for unbatched) to
+-- another batch.
 UPDATE reports
 SET delivery_batch_id = sqlc.arg(delivery_batch_id)
 WHERE project_id = sqlc.arg(project_id) AND delivery_state = 'pending'
-  AND delivery_batch_id = '';
+  AND delivery_batch_id = sqlc.arg(from_batch_id)
+  AND session_id IN (sqlc.slice('session_ids'));
+
+-- name: PendingBatchHasOtherReporters :one
+SELECT EXISTS (
+  SELECT 1 FROM reports
+  WHERE project_id = sqlc.arg(project_id) AND delivery_state = 'pending'
+    AND delivery_batch_id = sqlc.arg(delivery_batch_id)
+    AND session_id NOT IN (sqlc.slice('session_ids'))
+);
 
 -- name: ClaimPendingReportsByBatch :many
 UPDATE reports

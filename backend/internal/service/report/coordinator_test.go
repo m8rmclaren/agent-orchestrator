@@ -972,14 +972,34 @@ func (s *coordinatorStore) ListPendingReportsOfDoneProjects(context.Context) ([]
 	sortReports(pending)
 	return pending, nil
 }
-func (s *coordinatorStore) ClaimPendingReportBatch(_ context.Context, project domain.ProjectID, token string, at time.Time) ([]domain.ReportRecord, error) {
+func (s *coordinatorStore) ListPendingReportsByProject(_ context.Context, project domain.ProjectID) ([]domain.ReportRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Like the store: the project's earliest scheduled report names the batch,
-	// and unbatched reports join it only when that report is unbatched too.
-	var scheduled []domain.ReportRecord
+	var pending []domain.ReportRecord
 	for _, rec := range s.reports {
 		if rec.ProjectID == project && rec.DeliveryState == domain.ReportPending {
+			pending = append(pending, rec)
+		}
+	}
+	sortReports(pending)
+	return pending, nil
+}
+func (s *coordinatorStore) ClaimPendingReportBatch(_ context.Context, project domain.ProjectID, reporters []domain.SessionID, token string, at time.Time) ([]domain.ReportRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Like the store: the reporters' earliest scheduled report names the batch,
+	// unbatched reports join it only when that report is unbatched too, and a
+	// batch shared with other reporters is split off under a new id.
+	included := map[domain.SessionID]bool{}
+	for _, id := range reporters {
+		included[id] = true
+	}
+	pending := func(rec domain.ReportRecord) bool {
+		return rec.ProjectID == project && rec.DeliveryState == domain.ReportPending
+	}
+	var scheduled []domain.ReportRecord
+	for _, rec := range s.reports {
+		if pending(rec) && included[rec.SessionID] {
 			scheduled = append(scheduled, rec)
 		}
 	}
@@ -987,21 +1007,26 @@ func (s *coordinatorStore) ClaimPendingReportBatch(_ context.Context, project do
 		return nil, nil
 	}
 	sortReports(scheduled)
-	batchID := scheduled[0].DeliveryBatchID
-	if batchID == "" {
+	from, batchID := scheduled[0].DeliveryBatchID, scheduled[0].DeliveryBatchID
+	if from == "" {
 		batchID = "report-batch:" + scheduled[0].ID
+	} else {
+		for _, rec := range s.reports {
+			if pending(rec) && rec.DeliveryBatchID == from && !included[rec.SessionID] {
+				batchID = "report-batch:" + token
+				break
+			}
+		}
 	}
 	var claimed []domain.ReportRecord
 	for i := range s.reports {
-		if s.reports[i].ProjectID == project && s.reports[i].DeliveryState == domain.ReportPending {
-			if s.reports[i].DeliveryBatchID != batchID && (s.reports[i].DeliveryBatchID != "" || scheduled[0].DeliveryBatchID != "") {
-				continue
-			}
-			s.reports[i].DeliveryBatchID = batchID
-			s.reports[i].DeliveryAttempts++
-			s.reports[i].DeliveryState, s.reports[i].ClaimToken, s.reports[i].ClaimedAt = domain.ReportClaimed, token, at
-			claimed = append(claimed, s.reports[i])
+		if !pending(s.reports[i]) || !included[s.reports[i].SessionID] || s.reports[i].DeliveryBatchID != from {
+			continue
 		}
+		s.reports[i].DeliveryBatchID = batchID
+		s.reports[i].DeliveryAttempts++
+		s.reports[i].DeliveryState, s.reports[i].ClaimToken, s.reports[i].ClaimedAt = domain.ReportClaimed, token, at
+		claimed = append(claimed, s.reports[i])
 	}
 	sortReports(claimed)
 	return claimed, nil

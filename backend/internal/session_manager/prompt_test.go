@@ -143,7 +143,7 @@ func TestBuildSystemPrompt_WorkerHandlesTaskSourcesAndProviderPRRules(t *testing
 		"attach it to this worker first",
 		"Orchestrator resolves this session from `AO_SESSION_ID`",
 		"do not invent issue, PR, or MR requirements",
-		"Do not use the agent runtime's built-in subagent or task-delegation tools",
+		"built-in subagent or task-delegation tools only for read-only research and search",
 		"If no orchestrator is attached, continue serially and report the need for additional workers to the human",
 	} {
 		if !strings.Contains(got, want) {
@@ -220,6 +220,66 @@ func TestBuildSystemPrompt_WorkerWithOrchestratorUsesOrchestratorParallelHandoff
 	}
 	if !strings.Contains(got, "## Git and PR/MR Rules") {
 		t.Fatalf("worker prompt missing repository rules section heading:\n%s", got)
+	}
+}
+
+func TestBuildSystemPrompt_WorkerDelegationFollowsDepth(t *testing.T) {
+	project := promptProject{ID: "mer", Name: "Mercury", Repo: "https://github.com/acme/mercury"}
+	worker := buildSystemPromptText(systemPromptConfig{
+		Role: sessionPromptRoleWorker, Project: project, OrchestratorSessionID: "mer-orchestrator", Delegation: delegationSubWorkers,
+	})
+	for _, want := range []string{
+		"## Delegating to Sub-workers",
+		"`ao spawn --name <name> --prompt <brief>`",
+		"branched from the branch you have checked out",
+		"`git merge <branch>`",
+		"`ao session kill <session-id>`",
+		"Sub-workers cannot spawn sessions",
+		"spawn sub-workers as described in Delegating to Sub-workers",
+		"built-in subagent or task-delegation tools only for read-only research and search",
+	} {
+		if !strings.Contains(worker, want) {
+			t.Fatalf("delegating worker prompt missing %q:\n%s", want, worker)
+		}
+	}
+	if strings.Contains(worker, "Do not use the agent runtime's built-in subagent") || strings.Contains(worker, "ask the orchestrator to spawn additional worker sessions") {
+		t.Fatalf("delegating worker prompt kept the delegation ban:\n%s", worker)
+	}
+
+	sub := buildSystemPromptText(systemPromptConfig{
+		Role: sessionPromptRoleWorker, Project: project, OrchestratorSessionID: "mer-orchestrator",
+		ParentWorkerID: "mer-3", Delegation: delegationNone,
+	})
+	if strings.Contains(sub, "## Delegating to Sub-workers") {
+		t.Fatalf("sub-worker prompt offers delegation:\n%s", sub)
+	}
+	if !strings.Contains(sub, "This session is a sub-worker and cannot spawn sessions") {
+		t.Fatalf("sub-worker prompt does not say it cannot spawn:\n%s", sub)
+	}
+}
+
+func TestBuildSystemPrompt_SubWorkerCoordinatesWithItsParent(t *testing.T) {
+	got := buildSystemPromptText(systemPromptConfig{
+		Role:                  sessionPromptRoleWorker,
+		Project:               promptProject{ID: "mer", Name: "Mercury", Repo: "https://github.com/acme/mercury"},
+		OrchestratorSessionID: "mer-orchestrator",
+		ParentWorkerID:        "mer-3",
+		Delegation:            delegationNone,
+	})
+	for _, want := range []string{
+		"## Parent Worker Coordination",
+		"This session is a sub-worker of mer-3",
+		`ao send --session mer-3 --message "<your message>"`,
+		"Orchestrator delivers your reports to the worker that spawned you",
+		"when the worker that spawned you asks",
+		"send your final report (`ao report --done`)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("sub-worker prompt missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "## Orchestrator Agent Coordination") || strings.Contains(got, "ao send --session mer-orchestrator") {
+		t.Fatalf("sub-worker prompt points at the orchestrator:\n%s", got)
 	}
 }
 

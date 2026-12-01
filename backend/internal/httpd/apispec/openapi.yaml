@@ -21902,6 +21902,7 @@ components:
         requestedOutput:
           enum:
           - artifact
+          - branch
           type: string
         reviewerConfig:
           $ref: '#/components/schemas/AgentConfig'
@@ -29122,6 +29123,7 @@ components:
         requestedOutput:
           enum:
           - artifact
+          - branch
           type: string
         terminateOnPrMerge:
           type:
