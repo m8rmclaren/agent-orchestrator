@@ -77,6 +77,16 @@ type MoveManifest struct {
 	AutoInjectCI       bool                   `json:"autoInjectCI"`
 }
 
+// cloudRequestedOutput is the deliverable AO Cloud continues with. A branch
+// deliverable is merged locally by the worker that spawned the session, which
+// Cloud cannot reach, so the moved session continues as an ordinary task.
+func cloudRequestedOutput(out domain.RequestedOutput) domain.RequestedOutput {
+	if out == domain.RequestedOutputBranch {
+		return ""
+	}
+	return out
+}
+
 // MoveExport is the pushed session: what AO Cloud needs to continue it.
 type MoveExport struct {
 	Manifest    MoveManifest
@@ -159,7 +169,7 @@ func (s *Service) ExportMove(ctx context.Context, id domain.SessionID, in MoveEx
 		Branch: c.Branch, Tip: c.Tip(), WIP: c.Commit != "",
 		Harness: rec.Harness, Model: rec.Metadata.Model, Effort: rec.Metadata.Effort,
 		Permissions: rec.Metadata.Permissions, Mode: rec.Mode, DisplayName: rec.DisplayName,
-		IssueID: rec.IssueID, RequestedOutput: rec.RequestedOutput, PullRequests: prs,
+		IssueID: rec.IssueID, RequestedOutput: cloudRequestedOutput(rec.RequestedOutput), PullRequests: prs,
 		AutoReview: rec.AutoReviewEnabled, TerminateOnPRMerge: rec.TerminateOnPRMerge,
 		AutoInjectReview: rec.AutoInjectReview, AutoInjectCI: rec.AutoInjectCI,
 	}

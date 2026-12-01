@@ -788,7 +788,8 @@ func TestExportMoveRecordsTheMoveBeforePushing(t *testing.T) {
 	st.projects["mer"] = domain.ProjectRecord{ID: "mer", RepoOriginURL: "https://github.com/acme/app"}
 	st.sessions["mer-2"] = domain.SessionRecord{
 		ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
-		Activity: domain.Activity{State: domain.ActivityExited}, Metadata: domain.SessionMetadata{WorkspacePath: wt},
+		RequestedOutput: domain.RequestedOutputBranch,
+		Activity:        domain.Activity{State: domain.ActivityExited}, Metadata: domain.SessionMetadata{WorkspacePath: wt},
 	}
 	svc := NewWithDeps(Deps{Manager: &fakeCommander{}, Store: moveStore{fakeStore: st}})
 	if preview, err := svc.PreviewMove(context.Background(), "mer-2"); err != nil || preview.DefaultBranch != "main" {
@@ -800,6 +801,9 @@ func TestExportMoveRecordsTheMoveBeforePushing(t *testing.T) {
 	}
 	if got := git(wt, "ls-remote", "origin", "refs/heads/feat/move"); !strings.HasPrefix(got, out.Manifest.Tip) {
 		t.Fatalf("origin feat/move = %q, want %s", got, out.Manifest.Tip)
+	}
+	if out.Manifest.RequestedOutput != "" {
+		t.Fatalf("Manifest.RequestedOutput = %q, want empty: Cloud has no branch deliverable", out.Manifest.RequestedOutput)
 	}
 	if got := st.sessions["mer-2"].MoveStarted; got != "m-1" {
 		t.Fatalf("MoveStarted = %q, want m-1", got)
